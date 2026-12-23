@@ -1,0 +1,53 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+!.env.production.example
+*.pfx
+*.key
+*.pem
+appsettings.Development.local.json
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Logs & Temp
+*.log
+logs/
+tmp/
+
+# .NET
+bin/
+obj/
+out/
+TestResults/
+*.user
+*.suo
+*.cache
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+coverage/
+
+# Python / AI Service
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+
+# Local Volumes / Data
+postgres_data/
+redis_data/
+minio_data/

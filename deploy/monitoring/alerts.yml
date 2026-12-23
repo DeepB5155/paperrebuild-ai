@@ -1,0 +1,47 @@
+groups:
+  - name: paperrebuild-production-alerts
+    rules:
+      - alert: ServiceTargetDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PaperRebuild service target {{ $labels.job }} is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }} for more than 1 minute."
+
+      - alert: BackendHigh5xxRate
+        expr: increase(paperrebuild_api_responses_status_total{class="5xx"}[5m]) > 10
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Elevated 5xx errors in .NET API"
+          description: "More than 10 HTTP 5xx responses recorded over the last 5 minutes."
+
+      - alert: AiServiceHigh5xxRate
+        expr: increase(paperrebuild_ai_responses_status_total{class="5xx"}[5m]) > 5
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Elevated 5xx errors in Python AI service"
+          description: "More than 5 internal AI service failures in 5 minutes."
+
+      - alert: AuthRateLimitSpike
+        expr: increase(paperrebuild_api_rate_limited_total[5m]) > 50
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rate-limit spike (HTTP 429) detected on API"
+          description: "Possible brute-force auth attempt or traffic surge (>50 429s / 5m)."
+
+      - alert: BackendHighMemoryUsage
+        expr: paperrebuild_api_process_memory_bytes > 1342177280
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Backend memory usage above 1.25 GiB"
+          description: "Investigate memory pressure or container limit near 1.5 GiB."

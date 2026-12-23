@@ -1,0 +1,102 @@
+name: PaperRebuild AI CI/CD
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  ai-service-test:
+    name: AI Service Tests & Benchmark Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        working-directory: ai-service
+        run: |
+          pip install --no-cache-dir -r requirements.txt pytest
+          pip install --no-cache-dir --no-deps "rapidocr-onnxruntime>=1.2.0,<2.0.0"
+      - name: Run pytest suite
+        working-directory: ai-service
+        run: pytest -v tests
+
+  backend-test-and-migrations:
+    name: .NET 10 Integration Tests & EF Migration Bundle
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: paperrebuild
+          POSTGRES_USER: paperrebuild_app
+          POSTGRES_PASSWORD: ci_local_pg_password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      minio:
+        image: pgsty/minio:latest
+        env:
+          MINIO_ROOT_USER: ci_minio_user
+          MINIO_ROOT_PASSWORD: ci_minio_password
+        ports: ["9000:9000"]
+        options: >-
+          --entrypoint "/bin/sh"
+        # GitHub services run default command cleanly via compose or step setup
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Build & verify EF migrations script
+        working-directory: backend
+        run: |
+          dotnet build PaperRebuild.slnx --configuration Release
+          dotnet tool install --global dotnet-ef
+          dotnet ef migrations script --idempotent --no-build --project PaperRebuild.Infrastructure --startup-project PaperRebuild.Api --output ../artifacts/migrations.sql
+      - name: Run integration tests (Postgres)
+        working-directory: backend
+        env:
+          POSTGRES_HOST: localhost
+          POSTGRES_PORT: 5432
+          POSTGRES_DB: paperrebuild
+          POSTGRES_USER: paperrebuild_app
+          POSTGRES_PASSWORD: ci_local_pg_password
+        run: dotnet test PaperRebuild.Tests/PaperRebuild.Tests.csproj --configuration Release --verbosity normal
+
+  frontend-test-and-build:
+    name: Frontend Vitest & Vite Production Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install, test & build SPA
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+  container-build-and-release:
+    name: Production Container Build & Tag Verification
+    needs: [ai-service-test, backend-test-and-migrations, frontend-test-and-build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate production Compose config & build images
+        run: |
+          cp .env.production.example .env.prod.ci
+          docker compose -f docker-compose.prod.yml --env-file .env.prod.ci config > /dev/null
+          docker compose -f docker-compose.prod.yml --env-file .env.prod.ci build frontend backend ai-service
+      - name: Secret leakage hygiene check
+        run: |
+          ! grep -rnE "BEGIN (RSA|EC|PRIVATE) KEY|AKIA[0-9A-Z]{16}" ai-service backend frontend deploy

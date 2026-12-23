@@ -1,0 +1,8 @@
+# Optional custom offline word list for split-word matching across torn seams.
+# Add one word per line (case-insensitive). Lines starting with '#' are ignored.
+# Example local place names / domain terms:
+koba
+sola
+ahmedabad
+gandhinagar
+paperrebuild

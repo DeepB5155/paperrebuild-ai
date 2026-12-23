@@ -1,0 +1,48 @@
+{
+  "title": "PaperRebuild AI — Production Operations Dashboard",
+  "uid": "paperrebuild-ops-v1",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Service Liveness (UP)",
+      "type": "stat",
+      "targets": [{ "expr": "up{job=~\"paperrebuild-.*\"}" }],
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 }
+    },
+    {
+      "id": 2,
+      "title": "API Request Rate (req/s)",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "rate(paperrebuild_api_requests_total[1m])", "legendFormat": ".NET API" },
+        { "expr": "rate(paperrebuild_ai_requests_total[1m])", "legendFormat": "AI Service" }
+      ],
+      "gridPos": { "h": 8, "w": 12, "x": 6, "y": 0 }
+    },
+    {
+      "id": 3,
+      "title": "HTTP Error Classes (4xx / 429 / 5xx)",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "rate(paperrebuild_api_responses_status_total{class=\"4xx\"}[5m])", "legendFormat": "API 4xx" },
+        { "expr": "rate(paperrebuild_api_responses_status_total{class=\"5xx\"}[5m])", "legendFormat": "API 5xx" },
+        { "expr": "rate(paperrebuild_api_rate_limited_total[5m])", "legendFormat": "API 429" },
+        { "expr": "rate(paperrebuild_ai_responses_status_total{class=\"5xx\"}[5m])", "legendFormat": "AI 5xx" }
+      ],
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 }
+    },
+    {
+      "id": 4,
+      "title": "AI Object Cache Hit Ratio & Bytes",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "paperrebuild_ai_cache_hits_total / clamp_min(paperrebuild_ai_cache_hits_total + paperrebuild_ai_cache_misses_total, 1)", "legendFormat": "Hit Ratio" },
+        { "expr": "paperrebuild_ai_cache_bytes", "legendFormat": "Cache Bytes" }
+      ],
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 }
+    }
+  ]
+}

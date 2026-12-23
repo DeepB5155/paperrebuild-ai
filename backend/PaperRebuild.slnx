@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="PaperRebuild.Api/PaperRebuild.Api.csproj" />
+  <Project Path="PaperRebuild.Application/PaperRebuild.Application.csproj" />
+  <Project Path="PaperRebuild.Domain/PaperRebuild.Domain.csproj" />
+  <Project Path="PaperRebuild.Infrastructure/PaperRebuild.Infrastructure.csproj" />
+  <Project Path="PaperRebuild.Tests/PaperRebuild.Tests.csproj" />
+</Solution>
