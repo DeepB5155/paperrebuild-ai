@@ -54,15 +54,45 @@ jobs:
           export PATH="$PATH:$HOME/.dotnet/tools"
           mkdir -p ../artifacts
           dotnet ef migrations script --idempotent --no-build --configuration Release --project PaperRebuild.Infrastructure --startup-project PaperRebuild.Api --output ../artifacts/migrations.sql
-      - name: Run integration tests (Postgres)
+      - name: Start temporary MinIO & create CI test .env
+        run: |
+          docker run -d --name ci-minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=ci_minio_user \
+            -e MINIO_ROOT_PASSWORD=ci_minio_password \
+            pgsty/minio:latest server /data
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:9000/minio/health/live > /dev/null; then
+              echo "MinIO is healthy"
+              break
+            fi
+            sleep 1
+          done
+          cat << 'EOF' > .env
+          POSTGRES_HOST=localhost
+          POSTGRES_PORT=5432
+          POSTGRES_DB=paperrebuild
+          POSTGRES_USER=paperrebuild_app
+          POSTGRES_PASSWORD=ci_local_pg_password
+          MINIO_API_PORT=9000
+          MINIO_ROOT_USER=ci_minio_user
+          MINIO_ROOT_PASSWORD=ci_minio_password
+          JWT_SIGNING_KEY=ci-only-test-jwt-signing-key-with-more-than-64-characters-1234567890
+          EOF
+      - name: Run integration tests (Postgres & MinIO)
         working-directory: backend
         env:
+          PAPERREBUILD_TEST_DB: Host=localhost;Port=5432;Database=paperrebuild;Username=paperrebuild_app;Password=ci_local_pg_password
           POSTGRES_HOST: localhost
           POSTGRES_PORT: 5432
           POSTGRES_DB: paperrebuild
           POSTGRES_USER: paperrebuild_app
           POSTGRES_PASSWORD: ci_local_pg_password
         run: dotnet test PaperRebuild.Tests/PaperRebuild.Tests.csproj --no-build --configuration Release --verbosity normal
+      - name: Clean up CI test env & MinIO
+        if: always()
+        run: |
+          docker rm -f ci-minio || true
+          rm -f .env
 
   frontend-test-and-build:
     name: Frontend Vitest & Vite Production Build
