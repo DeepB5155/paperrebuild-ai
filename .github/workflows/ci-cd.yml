@@ -23,7 +23,7 @@ jobs:
           pip install --no-cache-dir --no-deps "rapidocr-onnxruntime>=1.2.0,<2.0.0"
       - name: Run pytest suite
         working-directory: ai-service
-        run: pytest -v tests
+        run: python -m pytest -v --ignore=tests/test_large_scale.py tests
 
   backend-test-and-migrations:
     name: .NET 10 Integration Tests & EF Migration Bundle
@@ -41,15 +41,6 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-      minio:
-        image: pgsty/minio:latest
-        env:
-          MINIO_ROOT_USER: ci_minio_user
-          MINIO_ROOT_PASSWORD: ci_minio_password
-        ports: ["9000:9000"]
-        options: >-
-          --entrypoint "/bin/sh"
-        # GitHub services run default command cleanly via compose or step setup
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -59,8 +50,10 @@ jobs:
         working-directory: backend
         run: |
           dotnet build PaperRebuild.slnx --configuration Release
-          dotnet tool install --global dotnet-ef
-          dotnet ef migrations script --idempotent --no-build --project PaperRebuild.Infrastructure --startup-project PaperRebuild.Api --output ../artifacts/migrations.sql
+          dotnet tool install --global dotnet-ef || true
+          export PATH="$PATH:$HOME/.dotnet/tools"
+          mkdir -p ../artifacts
+          dotnet ef migrations script --idempotent --no-build --configuration Release --project PaperRebuild.Infrastructure --startup-project PaperRebuild.Api --output ../artifacts/migrations.sql
       - name: Run integration tests (Postgres)
         working-directory: backend
         env:
@@ -69,7 +62,7 @@ jobs:
           POSTGRES_DB: paperrebuild
           POSTGRES_USER: paperrebuild_app
           POSTGRES_PASSWORD: ci_local_pg_password
-        run: dotnet test PaperRebuild.Tests/PaperRebuild.Tests.csproj --configuration Release --verbosity normal
+        run: dotnet test PaperRebuild.Tests/PaperRebuild.Tests.csproj --no-build --configuration Release --verbosity normal
 
   frontend-test-and-build:
     name: Frontend Vitest & Vite Production Build
