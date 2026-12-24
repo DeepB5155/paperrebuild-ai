@@ -23,6 +23,7 @@ import { AdminPortalPage } from '../../pages/Commercial/AdminPortalPage';
 import { ProfileSettingsPage } from '../../pages/Settings/ProfileSettingsPage';
 import { SegmentationPage } from '../../pages/Segmentation/SegmentationPage';
 import { UploadWorkspacePage } from '../../pages/UploadWorkspace/UploadWorkspacePage';
+import { V2WorkspacePage } from '../../pages/V2/V2WorkspacePage';
 import { ProtectedRoute } from './ProtectedRoute';
 
 function ComingSoonPage({ title, phase }: { title: string; phase: string }) {
@@ -60,6 +61,7 @@ export function AppRouter() {
             <Route path="/projects/:projectId/restoration" element={<RestorationIntelligencePage />} />
             <Route path="/projects/:projectId/intelligence" element={<DocumentIntelligencePage />} />
             <Route path="/new" element={<CreateProjectPage />} />
+            <Route path="/v2" element={<V2WorkspacePage />} />
             <Route path="/billing" element={<BillingAndUsagePage />} />
             <Route path="/teams" element={<TeamsAndReviewsPage />} />
             <Route path="/developer" element={<DeveloperApiPage />} />

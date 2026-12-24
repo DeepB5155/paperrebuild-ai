@@ -32,6 +32,7 @@ from app.rendering.seamless import (
     crop_rgba_to_content,
     rotate_rgba_cardinal_upright,
     stitch_component_composites,
+    stitch_multiseed_region_growing,
 )
 
 
@@ -373,35 +374,72 @@ def render_original_pixel_composite(
             )
             comp_buckets.setdefault(frag.component_id or "C01", []).append((frag, sl))
 
-        if cfg.stitch_components and len(comp_buckets) >= 2:
-            component_clusters: list[tuple[str, list[SeamLayer], float | None]] = []
-            for cid, entries in comp_buckets.items():
-                angs: list[float] = []
-                for f_item, _ in entries:
-                    if f_item.ocr_orientation_deg is not None:
-                        angs.append(math.radians(float(f_item.ocr_orientation_deg) + float(f_item.rotation)))
-                orient_deg = (
-                    math.degrees(
-                        math.atan2(
-                            sum(math.sin(a) for a in angs),
-                            sum(math.cos(a) for a in angs),
-                        )
+        all_entries = [entry for entries in comp_buckets.values() for entry in entries]
+        has_locked = any(f_item.is_locked for f_item, _ in all_entries)
+        if cfg.stitch_components and len(all_entries) >= 2:
+            if not has_locked:
+                # Option B: start directly from individual raw pieces (eliminates wrong pre-glued solver blocks!)
+                raw_items: list[tuple[str, list[SeamLayer], float | None]] = []
+                for f_item, sl in all_entries:
+                    orient_val = (
+                        float(f_item.ocr_orientation_deg) + float(f_item.rotation)
+                        if f_item.ocr_orientation_deg is not None
+                        else None
                     )
-                    if angs
-                    else None
-                )
-                component_clusters.append((cid, [sl for _, sl in entries], orient_deg))
+                    lbl = f_item.fragment_code or f_item.fragment_id[:8]
+                    raw_items.append((lbl, [sl], orient_val))
 
-            seamless_rgba = stitch_component_composites(
-                component_clusters,
-                canvas_w,
-                canvas_h,
-                seam_refine_px=cfg.seam_refine_px,
-                equalize_exposure=cfg.equalize_exposure,
-                feather_radius_px=cfg.feather_radius_px,
-                bridge_micro_gaps_px=cfg.bridge_micro_gaps_px,
-                step_frames=step_frames,
-            )
+                seamless_rgba = stitch_multiseed_region_growing(
+                    raw_items,
+                    canvas_w,
+                    canvas_h,
+                    seam_refine_px=cfg.seam_refine_px,
+                    equalize_exposure=cfg.equalize_exposure,
+                    feather_radius_px=cfg.feather_radius_px,
+                    bridge_micro_gaps_px=cfg.bridge_micro_gaps_px,
+                    step_frames=step_frames,
+                )
+            elif len(comp_buckets) >= 2:
+                # Preserve user-locked manual placements as rigid groups; stitch remaining clusters cleanly
+                component_clusters: list[tuple[str, list[SeamLayer], float | None]] = []
+                for cid, entries in comp_buckets.items():
+                    angs: list[float] = []
+                    for f_item, _ in entries:
+                        if f_item.ocr_orientation_deg is not None:
+                            angs.append(math.radians(float(f_item.ocr_orientation_deg) + float(f_item.rotation)))
+                    orient_deg = (
+                        math.degrees(
+                            math.atan2(
+                                sum(math.sin(a) for a in angs),
+                                sum(math.cos(a) for a in angs),
+                            )
+                        )
+                        if angs
+                        else None
+                    )
+                    component_clusters.append((cid, [sl for _, sl in entries], orient_deg))
+
+                seamless_rgba = stitch_component_composites(
+                    component_clusters,
+                    canvas_w,
+                    canvas_h,
+                    seam_refine_px=cfg.seam_refine_px,
+                    equalize_exposure=cfg.equalize_exposure,
+                    feather_radius_px=cfg.feather_radius_px,
+                    bridge_micro_gaps_px=cfg.bridge_micro_gaps_px,
+                    step_frames=step_frames,
+                )
+            else:
+                seam_layers = [sl for _, sl in all_entries]
+                seamless_rgba = build_seamless_rgba_composite(
+                    seam_layers,
+                    canvas_w,
+                    canvas_h,
+                    seam_refine_px=cfg.seam_refine_px,
+                    equalize_exposure=cfg.equalize_exposure,
+                    feather_radius_px=cfg.feather_radius_px,
+                    bridge_micro_gaps_px=cfg.bridge_micro_gaps_px,
+                )
         else:
             seam_layers = [sl for entries in comp_buckets.values() for _, sl in entries]
             seamless_rgba = build_seamless_rgba_composite(

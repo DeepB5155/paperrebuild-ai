@@ -10,8 +10,20 @@ import numpy as np
 
 
 @dataclass(frozen=True)
+class InkRay:
+    """Directed straight/diagonal non-ruled stroke exiting a fragment across a torn rim."""
+
+    x: float
+    y: float
+    dx: float  # unit vector pointing outward toward the torn rim
+    dy: float
+    length_px: float
+    lab: tuple[float, float, float]
+
+
+@dataclass(frozen=True)
 class SurfaceFeatures:
-    """Extracted structural line, stroke, and torn-vs-outer-border masks for one fragment/composite."""
+    """Extracted structural line, stroke, margin, ray, and rim masks for one fragment/composite."""
 
     fg_mask: np.ndarray  # bool (H, W)
     stroke_mask: np.ndarray  # bool (H, W) dark ink/text strokes away from outer bevel
@@ -22,6 +34,13 @@ class SurfaceFeatures:
     torn_rim_mask: np.ndarray  # bool (H, W) angled/jagged/concave internal tear rims
     straight_outer_rim_mask: np.ndarray  # bool (H, W) straight outer sheet borders
     fg_area: int
+    left_outer_rim_mask: np.ndarray | None = None
+    right_outer_rim_mask: np.ndarray | None = None
+    top_outer_rim_mask: np.ndarray | None = None
+    bottom_outer_rim_mask: np.ndarray | None = None
+    has_left_margin_cue: bool = False
+    ink_rays: tuple[InkRay, ...] = ()
+    line_phase_offsets: np.ndarray | None = None
 
 
 def _wrap_axis_180(deg: float) -> float:
@@ -142,16 +161,18 @@ def _detect_dominant_ruled_lines(
 def _classify_rim_segments(fg_mask: np.ndarray, line_axis_deg: float | None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Separate boundary pixels into torn seams vs straight outer sheet margins."""
     h, w = fg_mask.shape
+    # Pad by 1px False border so tight-cropped cutouts touching x=0/y=0 keep their true outer rims!
+    fg_pad = np.pad(fg_mask, ((1, 1), (1, 1)), mode="constant", constant_values=False)
     rim_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    eroded = cv2.erode(fg_mask.astype(np.uint8), rim_k, iterations=1) > 0
-    rim = fg_mask & (~eroded)
+    eroded_pad = cv2.erode(fg_pad.astype(np.uint8), rim_k, iterations=1) > 0
+    rim = (fg_pad & (~eroded_pad))[1 : h + 1, 1 : w + 1]
 
-    contours, _ = cv2.findContours(fg_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    contours, _ = cv2.findContours(fg_pad.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     if not contours:
         return rim, rim.copy(), np.zeros((h, w), dtype=bool)
 
     largest = max(contours, key=cv2.contourArea)
-    pts = largest[:, 0, :].astype(np.float64)
+    pts = largest[:, 0, :].astype(np.float64) - 1.0  # shift back from padded coords
     n = len(pts)
     if n < 30:
         return rim, rim.copy(), np.zeros((h, w), dtype=bool)
@@ -166,9 +187,9 @@ def _classify_rim_segments(fg_mask: np.ndarray, line_axis_deg: float | None) -> 
     outer_u8 = np.zeros((h, w), dtype=np.uint8)
 
     # Also mark pixels near deep convex-hull concavities as unconditionally torn
-    hull_mask = np.zeros((h, w), dtype=np.uint8)
+    hull_mask = np.zeros((h + 2, w + 2), dtype=np.uint8)
     cv2.drawContours(hull_mask, [cv2.convexHull(largest)], -1, 255, thickness=-1)
-    concavities = ((hull_mask > 127) & (~fg_mask)).astype(np.uint8) * 255
+    concavities = ((hull_mask > 127) & (~fg_pad))[1 : h + 1, 1 : w + 1].astype(np.uint8) * 255
     deep_concav = cv2.morphologyEx(concavities, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 127
     near_concav = cv2.dilate(deep_concav.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)), iterations=1) > 0
 
@@ -216,8 +237,336 @@ def _classify_rim_segments(fg_mask: np.ndarray, line_axis_deg: float | None) -> 
     return rim, torn_mask, outer_mask
 
 
-def extract_surface_features(bgr: np.ndarray, fg_mask: np.ndarray) -> SurfaceFeatures:
-    """Extract ruled lines, ink strokes, and torn vs straight outer border masks."""
+def _classify_oriented_outer_sides(
+    fg_mask: np.ndarray,
+    outer_rim_mask: np.ndarray,
+    ref_h_deg: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Split straight outer rim pixels into left, right, top, bottom based on outward normal."""
+    h, w = fg_mask.shape
+    empty = np.zeros((h, w), dtype=bool)
+    if not np.any(outer_rim_mask):
+        return empty, empty.copy(), empty.copy(), empty.copy()
+
+    # Pad by 2px False border so distance gradient correctly points outward on image-edge margins
+    fg_pad = np.pad(fg_mask, ((2, 2), (2, 2)), mode="constant", constant_values=False)
+    dist = cv2.distanceTransform(fg_pad.astype(np.uint8), cv2.DIST_L2, 5)
+    blurred = cv2.GaussianBlur(dist, (0, 0), sigmaX=2.0)
+    gx = cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3)[2 : h + 2, 2 : w + 2]
+    gy = cv2.Sobel(blurred, cv2.CV_32F, 0, 1, ksize=3)[2 : h + 2, 2 : w + 2]
+
+    # Normalize horizontal axis into (-90, 90] so ~180 deg never swaps left<->right or top<->bottom!
+    norm_h = ((ref_h_deg + 90.0) % 180.0) - 90.0
+    rad = math.radians(norm_h)
+    ux, uy = math.cos(rad), math.sin(rad)   # sheet right vector
+    vx, vy = -math.sin(rad), math.cos(rad)  # sheet down vector
+
+    ys, xs = np.where(outer_rim_mask)
+    ox = -gx[ys, xs]
+    oy = -gy[ys, xs]
+    dot_r = ox * ux + oy * uy
+    dot_d = ox * vx + oy * vy
+    mag_r = np.abs(dot_r)
+    mag_d = np.abs(dot_d)
+
+    left_m = np.zeros((h, w), dtype=bool)
+    right_m = np.zeros((h, w), dtype=bool)
+    top_m = np.zeros((h, w), dtype=bool)
+    bot_m = np.zeros((h, w), dtype=bool)
+
+    is_horiz_side = mag_r >= mag_d
+    left_sel = is_horiz_side & (dot_r < 0)
+    right_sel = is_horiz_side & (dot_r >= 0)
+    top_sel = (~is_horiz_side) & (dot_d < 0)
+    bot_sel = (~is_horiz_side) & (dot_d >= 0)
+
+    left_m[ys[left_sel], xs[left_sel]] = True
+    right_m[ys[right_sel], xs[right_sel]] = True
+    top_m[ys[top_sel], xs[top_sel]] = True
+    bot_m[ys[bot_sel], xs[bot_sel]] = True
+    return left_m, right_m, top_m, bot_m
+
+
+def _detect_left_margin_cue(
+    fg_mask: np.ndarray,
+    left_outer_mask: np.ndarray,
+    stroke_mask: np.ndarray,
+    line_mask: np.ndarray,
+) -> bool:
+    """Detect whether a straight left outer border carries document-left margin or bullet-column cues."""
+    h, w = fg_mask.shape
+    ys_l, xs_l = np.where(left_outer_mask)
+    if ys_l.size < max(36, int(0.35 * h)) or w < 56:
+        return False
+
+    x_edge = int(round(float(np.median(xs_l))))
+    if x_edge > int(0.35 * w):
+        return False
+
+    y0 = max(0, int(ys_l.min()))
+    y1 = min(h, int(ys_l.max()) + 1)
+    if (y1 - y0) < max(36, int(0.35 * h)):
+        return False
+
+    text_ink = stroke_mask & (~line_mask)
+    # Remove tiny edge artifacts right on the paper border
+    m_start = min(w - 1, x_edge + 4)
+    m_end = min(w, x_edge + 15)
+    c_start = min(w - 1, x_edge + 16)
+    c_end = min(w, x_edge + 58)
+    if m_end <= m_start or c_end <= c_start:
+        return False
+
+    margin_strip = text_ink[y0:y1, m_start:m_end]
+    content_strip = text_ink[y0:y1, c_start:c_end]
+    margin_fg = fg_mask[y0:y1, m_start:m_end]
+    content_fg = fg_mask[y0:y1, c_start:c_end]
+    if int(np.count_nonzero(margin_fg)) < 120 or int(np.count_nonzero(content_fg)) < 200:
+        return False
+
+    m_dens = float(np.count_nonzero(margin_strip)) / float(np.count_nonzero(margin_fg))
+    c_dens = float(np.count_nonzero(content_strip)) / float(np.count_nonzero(content_fg))
+
+    # Case 1: Clean quiet left margin strip immediately followed by real text content
+    if m_dens <= 0.032 and c_dens >= 0.052:
+        return True
+
+    # Case 2: Vertical column of discrete bullet/dash/arrow marks inside the left indent band
+    band_x0 = min(w - 1, x_edge + 5)
+    band_x1 = min(w, x_edge + 44)
+    if band_x1 <= band_x0:
+        return False
+    lead_u8 = text_ink[y0:y1, band_x0:band_x1].astype(np.uint8) * 255
+    n_cc, _, stats, centroids = cv2.connectedComponentsWithStats(lead_u8, connectivity=8)
+    bullet_xs: list[float] = []
+    bullet_ys: list[float] = []
+    for k in range(1, n_cc):
+        area = int(stats[k, cv2.CC_STAT_AREA])
+        bw = int(stats[k, cv2.CC_STAT_WIDTH])
+        bh = int(stats[k, cv2.CC_STAT_HEIGHT])
+        if 8 <= area <= 260 and bw <= 22 and bh <= 18:
+            bullet_xs.append(float(centroids[k, 0]))
+            bullet_ys.append(float(centroids[k, 1]))
+    if len(bullet_xs) >= 2:
+        # Check for >= 2 vertically separated leading marks aligned within a narrow x-column
+        for i in range(len(bullet_xs)):
+            aligned_cnt = 1
+            for j in range(i + 1, len(bullet_xs)):
+                if abs(bullet_xs[j] - bullet_xs[i]) <= 12.0 and abs(bullet_ys[j] - bullet_ys[i]) >= 18.0:
+                    aligned_cnt += 1
+            if aligned_cnt >= 2:
+                return True
+    return False
+
+
+def _extract_ink_rays(
+    bgr: np.ndarray,
+    fg_mask: np.ndarray,
+    torn_rim_mask: np.ndarray,
+    line_axis_deg: float | None,
+) -> tuple[InkRay, ...]:
+    """Extract straight/diagonal non-ruled ink strokes exiting across a torn rim (e.g. X marks, borders)."""
+    h, w = fg_mask.shape
+    if not np.any(torn_rim_mask) or min(h, w) < 28:
+        return ()
+
+    dist_fg = cv2.distanceTransform(fg_mask.astype(np.uint8), cv2.DIST_L2, 5)
+    interior = fg_mask & (dist_fg >= 3.0)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    med = cv2.medianBlur(gray.astype(np.uint8), 21).astype(np.float32)
+    dark_resp = np.clip(med - gray, 0.0, 255.0)
+    # Enhance blue/cool ballpoint ink strongly without firing on ruled gray lines
+    b_minus_r = np.clip(bgr[:, :, 0].astype(np.float32) - bgr[:, :, 2].astype(np.float32), 0.0, 255.0)
+    ink_resp = np.maximum(dark_resp, b_minus_r * 1.4)
+    # Emphasize stronger ink lines (avoid faint paper grain & tiny handwriting noise)
+    bin_ink = np.where(interior & (ink_resp > 22.0), np.uint8(255), np.uint8(0))
+
+    min_len = max(24.0, float(min(h, w)) * 0.16)
+    segs = cv2.HoughLinesP(
+        bin_ink,
+        rho=1.0,
+        theta=np.pi / 360.0,
+        threshold=max(18, int(min_len * 0.7)),
+        minLineLength=min_len,
+        maxLineGap=10.0,
+    )
+    if segs is None or len(segs) == 0:
+        return ()
+
+    dist_to_torn = cv2.distanceTransform((~torn_rim_mask).astype(np.uint8), cv2.DIST_L2, 5)
+    lab_img = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    raw_rays: list[InkRay] = []
+    for raw in segs[:, 0]:
+        x1, y1, x2, y2 = (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
+        ln = math.hypot(x2 - x1, y2 - y1)
+        if ln < min_len:
+            continue
+        ang = _wrap_axis_180(math.degrees(math.atan2(y2 - y1, x2 - x1)))
+        # Exclude horizontal ruled lines (already scored via line phase & line_hits)
+        if line_axis_deg is not None and _axis_diff_180(ang, line_axis_deg) <= 9.0:
+            continue
+
+        ix1, iy1 = max(0, min(w - 1, int(round(x1)))), max(0, min(h - 1, int(round(y1))))
+        ix2, iy2 = max(0, min(w - 1, int(round(x2)))), max(0, min(h - 1, int(round(y2))))
+        d1 = float(dist_to_torn[iy1, ix1])
+        d2 = float(dist_to_torn[iy2, ix2])
+
+        # Sample LAB color along the segment (keep darkest 50% pixels)
+        ts = np.linspace(0.1, 0.9, 9)
+        xs_s = np.clip(np.round(x1 + ts * (x2 - x1)).astype(np.int32), 0, w - 1)
+        ys_s = np.clip(np.round(y1 + ts * (y2 - y1)).astype(np.int32), 0, h - 1)
+        samples = lab_img[ys_s, xs_s]
+        dark_sel = samples[samples[:, 0] <= float(np.percentile(samples[:, 0], 55.0))]
+        med_lab = np.median(dark_sel if len(dark_sel) > 0 else samples, axis=0)
+        lab_t = (float(med_lab[0]), float(med_lab[1]), float(med_lab[2]))
+
+        ux, uy = (x2 - x1) / ln, (y2 - y1) / ln
+        if d1 <= 22.0:
+            raw_rays.append(InkRay(x=x1, y=y1, dx=-ux, dy=-uy, length_px=ln, lab=lab_t))
+        if d2 <= 22.0:
+            raw_rays.append(InkRay(x=x2, y=y2, dx=ux, dy=uy, length_px=ln, lab=lab_t))
+
+    # Deduplicate nearly identical rays (same endpoint & direction) keeping longest first
+    raw_rays.sort(key=lambda r: -r.length_px)
+    kept: list[InkRay] = []
+    for r in raw_rays:
+        if any(math.hypot(r.x - k.x, r.y - k.y) <= 14.0 and (r.dx * k.dx + r.dy * k.dy) >= 0.94 for k in kept):
+            continue
+        kept.append(r)
+        if len(kept) >= 16:
+            break
+    return tuple(kept)
+
+
+def _score_ink_rays(
+    base_rays: tuple[InkRay, ...],
+    part_rays: tuple[InkRay, ...],
+    base_fg_padded: np.ndarray,
+    part_fg: np.ndarray,
+    b_pad: int,
+    rel_dx: int,
+    rel_dy: int,
+) -> tuple[float, int, int]:
+    """Return `(ray_score, matched_count, severed_count)` for directional non-ruled ink strokes."""
+    if not base_rays and not part_rays:
+        return 0.0, 0, 0
+
+    ch, cw = base_fg_padded.shape
+    hp, wp = part_fg.shape
+    bx_off = b_pad
+    by_off = b_pad
+    px_off = b_pad + rel_dx
+    py_off = b_pad + rel_dy
+
+    # Match rays greedily 1-to-1 by strongest collinearity + proximity + ink color match
+    cand_matches: list[tuple[float, int, int]] = []
+    for i, rb in enumerate(base_rays):
+        bx, by = rb.x + bx_off, rb.y + by_off
+        for j, rp in enumerate(part_rays):
+            px, py = rp.x + px_off, rp.y + py_off
+            dist = math.hypot(px - bx, py - by)
+            if dist > 48.0:
+                continue
+            # Anti-parallel outward vectors meet head-on across the seam
+            collin = -(rb.dx * rp.dx + rb.dy * rp.dy)
+            if collin < 0.92:  # > ~23 deg off
+                continue
+            # Perpendicular miss from midpoint line
+            mx, my = 0.5 * (bx + px), 0.5 * (by + py)
+            miss_b = abs((mx - bx) * (-rb.dy) + (my - by) * rb.dx)
+            miss_p = abs((mx - px) * (-rp.dy) + (my - py) * rp.dx)
+            miss = 0.5 * (miss_b + miss_p)
+            if miss > 12.0:
+                continue
+            # Ink chroma similarity (blue pen matches blue pen, black matches black)
+            d_chroma = math.hypot(rb.lab[1] - rp.lab[1], rb.lab[2] - rp.lab[2])
+            if d_chroma > 26.0:
+                continue
+            len_wt = min(1.5, 0.7 + min(rb.length_px, rp.length_px) / 140.0)
+            miss_factor = max(0.25, 1.0 - miss / 16.0)
+            sc = 260.0 * collin * miss_factor * len_wt
+            cand_matches.append((sc, i, j))
+
+    cand_matches.sort(key=lambda item: -item[0])
+    used_b: set[int] = set()
+    used_p: set[int] = set()
+    total_score = 0.0
+    matched = 0
+    for sc, i, j in cand_matches:
+        if i in used_b or j in used_p:
+            continue
+        used_b.add(i)
+        used_p.add(j)
+        total_score += sc
+        matched += 1
+
+    # Abrupt-termination penalty: strong ray shoots straight into blank paper of the opposing cluster
+    severed = 0
+    for i, rb in enumerate(base_rays):
+        if i in used_b or rb.length_px < 42.0:
+            continue
+        tx = int(round(rb.x + rb.dx * 16.0)) + bx_off - px_off
+        ty = int(round(rb.y + rb.dy * 16.0)) + by_off - py_off
+        if 0 <= tx < wp and 0 <= ty < hp and part_fg[ty, tx]:
+            severed += 1
+            total_score -= 95.0
+
+    for j, rp in enumerate(part_rays):
+        if j in used_p or rp.length_px < 42.0:
+            continue
+        tx = int(round(rp.x + rp.dx * 16.0)) + px_off
+        ty = int(round(rp.y + rp.dy * 16.0)) + py_off
+        if 0 <= tx < cw and 0 <= ty < ch and base_fg_padded[ty, tx]:
+            severed += 1
+            total_score -= 95.0
+
+    return total_score, matched, severed
+
+
+def _score_text_baseline_corr(
+    base_text: np.ndarray,
+    part_text: np.ndarray,
+    rel_dx: int,
+    rel_dy: int,
+) -> float:
+    """Compute row-density correlation [-1..+1] along the horizontal seam overlap between two clusters."""
+    h1, w1 = base_text.shape
+    h2, w2 = part_text.shape
+    y0, y1 = max(0, rel_dy), min(h1, rel_dy + h2)
+    if (y1 - y0) < 36:
+        return 0.0
+
+    # Determine which side faces the seam
+    cx1 = w1 * 0.5
+    cx2 = rel_dx + w2 * 0.5
+    strip_w = max(24, min(56, w1 // 3, w2 // 3))
+    if cx2 >= cx1:
+        b_strip = base_text[y0:y1, max(0, w1 - strip_w) : w1]
+        p_strip = part_text[y0 - rel_dy : y1 - rel_dy, : min(w2, strip_w)]
+    else:
+        b_strip = base_text[y0:y1, : min(w1, strip_w)]
+        p_strip = part_text[y0 - rel_dy : y1 - rel_dy, max(0, w2 - strip_w) : w2]
+
+    prof_b = cv2.GaussianBlur(b_strip.mean(axis=1).astype(np.float32).reshape(-1, 1), (1, 7), 1.6).ravel()
+    prof_p = cv2.GaussianBlur(p_strip.mean(axis=1).astype(np.float32).reshape(-1, 1), (1, 7), 1.6).ravel()
+    if float(prof_b.max()) < 0.03 and float(prof_p.max()) < 0.03:
+        return 0.0
+    if float(prof_b.max()) < 0.02 or float(prof_p.max()) < 0.02:
+        # Text running right into blank paper across a horizontal tear gets mild negative signal
+        return -0.25
+
+    nb = float(np.linalg.norm(prof_b))
+    np_ = float(np.linalg.norm(prof_p))
+    if nb < 1e-6 or np_ < 1e-6:
+        return 0.0
+    cos = float(np.dot(prof_b, prof_p) / (nb * np_))
+    # Map [0.0 .. 1.0] -> [-0.35 .. +1.0]
+    return float(max(-0.35, min(1.0, (cos - 0.25) / 0.75)))
+
+
+def extract_surface_features(bgr: np.ndarray, fg_mask: np.ndarray, *, extract_rays: bool = False) -> SurfaceFeatures:
+    """Extract ruled lines, ink strokes, side-aware outer margins, phase offsets, and optional ink rays."""
     dist = cv2.distanceTransform(fg_mask.astype(np.uint8), cv2.DIST_L2, 5)
     interior = fg_mask & (dist >= 3.0)
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -226,6 +575,14 @@ def extract_surface_features(bgr: np.ndarray, fg_mask: np.ndarray) -> SurfaceFea
 
     line_axis_deg, line_mask, spacing = _detect_dominant_ruled_lines(bgr, fg_mask)
     rim_mask, torn_mask, outer_mask = _classify_rim_segments(fg_mask, line_axis_deg)
+
+    left_m, right_m, top_m, bot_m = _classify_oriented_outer_sides(
+        fg_mask, outer_mask, line_axis_deg if line_axis_deg is not None else 0.0
+    )
+    has_left_cue = _detect_left_margin_cue(fg_mask, left_m, stroke_mask, line_mask) if extract_rays else False
+    rays = _extract_ink_rays(bgr, fg_mask, torn_mask, line_axis_deg) if extract_rays else ()
+    phase_offs = extract_line_phase_offsets(line_mask, line_axis_deg) if extract_rays else None
+
     return SurfaceFeatures(
         fg_mask=fg_mask,
         stroke_mask=stroke_mask,
@@ -236,6 +593,13 @@ def extract_surface_features(bgr: np.ndarray, fg_mask: np.ndarray) -> SurfaceFea
         torn_rim_mask=torn_mask,
         straight_outer_rim_mask=outer_mask,
         fg_area=max(1, int(np.count_nonzero(fg_mask))),
+        left_outer_rim_mask=left_m,
+        right_outer_rim_mask=right_m,
+        top_outer_rim_mask=top_m,
+        bottom_outer_rim_mask=bot_m,
+        has_left_margin_cue=has_left_cue,
+        ink_rays=rays,
+        line_phase_offsets=phase_offs,
     )
 
 
@@ -374,10 +738,16 @@ def _score_pose_fullres(
     rel_dy: int,
     w1: int,
     h1: int,
-    max_ov_ratio: float = 0.018,
+    max_ov_ratio: float = 0.022,
     min_touch_px: int = 36,
-) -> float | None:
-    """Evaluate exact full-resolution tooth-to-tooth fit, ruled-line phase, stroke lock, and overlap."""
+    b_left_ring: np.ndarray | None = None,
+    b_right_ring: np.ndarray | None = None,
+    b_top_ring: np.ndarray | None = None,
+    b_bot_ring: np.ndarray | None = None,
+    check_pocket_wide: bool = True,
+    return_details: bool = False,
+) -> float | tuple[float, dict[str, float]] | None:
+    """Evaluate full-resolution tooth-to-tooth fit, margin rules, ruled-line phase, rays, and overlap."""
     ch, cw = b_feat.fg_mask.shape
     h2, w2 = p_feat.fg_mask.shape
     dx, dy = b_pad + rel_dx, b_pad + rel_dy
@@ -406,57 +776,149 @@ def _score_pose_fullres(
     )
     outer_outer = int(np.count_nonzero(b_outer_ring[y0:y1, x0:x1] & sub_po))
 
-    # Measure continuous ruled-line & handwriting/X-stroke hits crossing the seam
+    # Improvement 1: Directional left/right outer-margin collision guard
+    margin_penalty = 0.0
+    # Stricter directional bullet/left-margin guard when part touches base's right edge
+    if p_feat.left_outer_rim_mask is not None and b_right_ring is not None:
+        p_left_sub = p_feat.left_outer_rim_mask[sy0:sy1, sx0:sx1]
+        p_left_hit = int(np.count_nonzero(b_ring[y0:y1, x0:x1] & p_left_sub))
+        if p_left_hit >= 14:
+            margin_penalty += float(p_left_hit) * 14.0
+            if p_feat.has_left_margin_cue:
+                margin_penalty += 520.0
+        p_lr_hit = int(np.count_nonzero(b_right_ring[y0:y1, x0:x1] & p_left_sub))
+        if p_lr_hit >= 10:
+            margin_penalty += float(p_lr_hit) * 12.0
+    if p_feat.right_outer_rim_mask is not None and b_left_ring is not None:
+        p_right_sub = p_feat.right_outer_rim_mask[sy0:sy1, sx0:sx1]
+        p_rl_hit = int(np.count_nonzero(b_left_ring[y0:y1, x0:x1] & p_right_sub))
+        if p_rl_hit >= 10:
+            margin_penalty += float(p_rl_hit) * 9.0
+        if b_feat.has_left_margin_cue:
+            b_left_hit = int(np.count_nonzero(b_left_ring[y0:y1, x0:x1] & sub_pm))
+            if b_left_hit >= 14:
+                margin_penalty += float(b_left_hit) * 10.0 + 380.0
+
+    # Measure continuous ruled-line & tighter handwriting stroke hits crossing the seam
     line_hits = int(np.count_nonzero(b_line_near[y0:y1, x0:x1] & p_line_seam[sy0:sy1, sx0:sx1]))
     stroke_hits = int(np.count_nonzero(b_stroke_near[y0:y1, x0:x1] & p_stroke_seam[sy0:sy1, sx0:sx1]))
 
-    # Penalize large trapped gap pockets directly between touching regions
+    # Improvement 2: Live ruled-line phase score inside full-res scoring (kills half-row shifts!)
+    phase_score = 0.0
+    phase_term = 0.0
+    if (
+        b_feat.line_phase_offsets is not None
+        and p_feat.line_phase_offsets is not None
+        and b_feat.line_phase_offsets.size >= 2
+        and p_feat.line_phase_offsets.size >= 2
+        and b_feat.line_axis_deg is not None
+        and b_feat.line_spacing_px is not None
+        and p_feat.line_spacing_px is not None
+    ):
+        sp_ratio = min(b_feat.line_spacing_px, p_feat.line_spacing_px) / max(
+            b_feat.line_spacing_px, p_feat.line_spacing_px, 1.0
+        )
+        if sp_ratio >= 0.80:
+            avg_sp = 0.5 * (b_feat.line_spacing_px + p_feat.line_spacing_px)
+            phase_score = compute_ruled_line_phase_score(
+                b_feat.line_phase_offsets,
+                p_feat.line_phase_offsets,
+                avg_sp,
+                b_feat.line_axis_deg,
+                rel_dx,
+                rel_dy,
+            )
+            if phase_score >= 0.65:
+                phase_term = phase_score * 210.0
+            elif phase_score < 0.30:
+                phase_term = -(0.50 - phase_score) * 320.0
+            else:
+                phase_term = phase_score * 65.0
+
+    # Bounding-box compactness & parallel margin snap
     bx0, by0 = min(b_pad, dx), min(b_pad, dy)
     bx1, by1 = max(b_pad + w1, dx + w2), max(b_pad + h1, dy + h2)
     bw, bh = max(1, bx1 - bx0), max(1, by1 - by0)
     union_area = b_feat.fg_area + p_feat.fg_area - ov
     fill_ratio = float(union_area) / float(bw * bh)
 
-    # Subtle outer-margin snap helps align parallel sheet edges when pieces share a row/column
     ov_x = max(0, min(b_pad + w1, dx + w2) - max(b_pad, dx))
     ov_y = max(0, min(b_pad + h1, dy + h2) - max(b_pad, dy))
-    if ov_x >= 0.50 * min(w1, w2):
-        margin_align = -min(abs(dx - b_pad), abs((dx + w2) - (b_pad + w1)))
-    elif ov_y >= 0.50 * min(h1, h2):
-        margin_align = -min(abs(dy - b_pad), abs((dy + h2) - (b_pad + h1)))
+    margin_align_bonus = 0.0
+    if ov_x >= 0.45 * min(w1, w2):
+        l_err = abs(dx - b_pad)
+        r_err = abs((dx + w2) - (b_pad + w1))
+        margin_align = -min(l_err, r_err)
+        if l_err <= 14:
+            margin_align_bonus += 160.0 * (1.0 - l_err / 18.0)
+        if r_err <= 14:
+            margin_align_bonus += 90.0 * (1.0 - r_err / 18.0)
+    elif ov_y >= 0.45 * min(h1, h2):
+        t_err = abs(dy - b_pad)
+        b_err = abs((dy + h2) - (b_pad + h1))
+        margin_align = -min(t_err, b_err)
+        if t_err <= 14:
+            margin_align_bonus += 80.0 * (1.0 - t_err / 18.0)
     else:
         margin_align = -0.5 * (
             min(abs(dx - b_pad), abs((dx + w2) - (b_pad + w1)))
             + min(abs(dy - b_pad), abs((dy + h2) - (b_pad + h1)))
         )
 
-    # Compute local seam-gap ratio: how tightly the contact bbox is filled with paper (kills bad V-gaps)
+    # Improvement 4: Wider trapped-pocket penalty (45px close at 0.5x scale catches V-shaped white gaps!)
     sub_b = b_feat.fg_mask[y0:y1, x0:x1]
-    contact_mask = (b_ring[y0:y1, x0:x1] & sub_pm)
+    contact_mask = b_ring[y0:y1, x0:x1] & sub_pm
     cy_l, cx_l = np.where(contact_mask)
+    pocket_px = 0
     pocket_penalty = 0.0
     if cx_l.size > 0:
-        px0, px1 = max(0, int(cx_l.min()) - 8), min(sub_b.shape[1], int(cx_l.max()) + 9)
-        py0, py1 = max(0, int(cy_l.min()) - 8), min(sub_b.shape[0], int(cy_l.max()) + 9)
-        # Check empty pixels along the vertical/horizontal span separating the two halves
+        pad_pk = 20 if check_pocket_wide else 8
+        px0, px1 = max(0, int(cx_l.min()) - pad_pk), min(sub_b.shape[1], int(cx_l.max()) + pad_pk + 1)
+        py0, py1 = max(0, int(cy_l.min()) - pad_pk), min(sub_b.shape[0], int(cy_l.max()) + pad_pk + 1)
         pair_union = (sub_b[py0:py1, px0:px1] | sub_pm[py0:py1, px0:px1]).astype(np.uint8)
-        closed_p = cv2.morphologyEx(pair_union * 255, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))) > 127
-        pocket_px = int(np.count_nonzero(closed_p & (~(pair_union > 0))))
-        pocket_penalty = float(pocket_px) * 0.55
+        ph_u, pw_u = pair_union.shape
+        if check_pocket_wide and min(ph_u, pw_u) >= 36:
+            sm_u = cv2.resize(pair_union * 255, (max(8, pw_u // 2), max(8, ph_u // 2)), interpolation=cv2.INTER_NEAREST)
+            closed_sm = cv2.morphologyEx(sm_u, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23))) > 127
+            pocket_px = int(np.count_nonzero(closed_sm & (sm_u < 128))) * 4
+        else:
+            closed_p = cv2.morphologyEx(pair_union * 255, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))) > 127
+            pocket_px = int(np.count_nonzero(closed_p & (~(pair_union > 0))))
+        pocket_penalty = float(pocket_px) * 0.85
 
-    # Reward exact ruled-line phase continuity across the seam
+    # Only apply heavy outer-edge collision penalties when pieces are genuinely torn (not just 4 corners)
+    p_torn_frac = float(np.count_nonzero(p_feat.torn_rim_mask)) / float(max(1, np.count_nonzero(p_feat.rim_mask))) if np.any(p_feat.rim_mask) else 0.0
+    genuinely_torn = p_torn_frac >= 0.35 or (torn_torn >= 75)
+    outer_wt = 2.8 if genuinely_torn else 0.15
+    to_wt = 7.5 if genuinely_torn else 0.5
     sc = (
         float(torn_torn) * 6.5
         + float(touch) * 1.1
-        - float(torn_outer) * 2.8
-        - float(outer_outer) * 0.8
+        - float(torn_outer) * to_wt
+        - float(outer_outer) * outer_wt
         - float(ov) * 7.5
+        - margin_penalty
         - pocket_penalty
-        + float(line_hits) * 16.0
-        + float(stroke_hits) * 14.0
+        + float(line_hits) * 15.0
+        + float(stroke_hits) * 11.0
+        + phase_term
         + fill_ratio * 320.0
         + float(margin_align) * 0.45
+        + margin_align_bonus
     )
+    if return_details:
+        return float(sc), {
+            "touch_px": float(touch),
+            "torn_torn_px": float(torn_torn),
+            "torn_outer_px": float(torn_outer),
+            "outer_outer_px": float(outer_outer),
+            "line_hits": float(line_hits),
+            "stroke_hits": float(stroke_hits),
+            "overlap_px": float(ov),
+            "margin_penalty": float(margin_penalty),
+            "pocket_px": float(pocket_px),
+            "line_phase_score": float(phase_score),
+        }
     return float(sc)
 
 
@@ -582,8 +1044,9 @@ def find_best_attachment_fft_icp(
 
     base_bgr = cv2.cvtColor(base_rgba[:, :, :3], cv2.COLOR_RGB2BGR)
     part_bgr = cv2.cvtColor(part_rgba[:, :, :3], cv2.COLOR_RGB2BGR)
-    base_feat_full = extract_surface_features(base_bgr, base_mask)
-    part_feat_raw = extract_surface_features(part_bgr, part_mask)
+    base_feat_full = extract_surface_features(base_bgr, base_mask, extract_rays=True)
+    part_feat_raw = extract_surface_features(part_bgr, part_mask, extract_rays=True)
+    base_text_only = base_feat_full.stroke_mask & (~base_feat_full.line_mask)
 
     ang_list = compute_angle_candidates(
         base_orient_deg,
@@ -603,14 +1066,30 @@ def find_best_attachment_fft_icp(
     b_sm_feat = extract_surface_features(b_sm_bgr, b_small[:, :, 3] > 0)
 
     k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    k13 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    k9 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
 
-    b_sm_ring = (cv2.dilate(b_sm_feat.fg_mask.astype(np.uint8), k5, iterations=1) > 0) & (~b_sm_feat.fg_mask)
-    b_sm_torn_ring = (cv2.dilate(b_sm_feat.torn_rim_mask.astype(np.uint8), k5, iterations=1) > 0) & (~b_sm_feat.fg_mask)
-    b_sm_outer_ring = (cv2.dilate(b_sm_feat.straight_outer_rim_mask.astype(np.uint8), k5, iterations=1) > 0) & (~b_sm_feat.fg_mask)
+    # Pad coarse base masks by 8px so tight-cropped edges touching x=0/y=0 keep their outer contact rings!
+    sm_pad = 8
+    def _pad_sm(m: np.ndarray) -> np.ndarray:
+        return np.pad(m, ((sm_pad, sm_pad), (sm_pad, sm_pad)), mode="constant", constant_values=False)
+
+    bsm_fg_p = _pad_sm(b_sm_feat.fg_mask)
+    b_sm_ring = (cv2.dilate(bsm_fg_p.astype(np.uint8), k5, iterations=1) > 0) & (~bsm_fg_p)
+    b_sm_torn_ring = (cv2.dilate(_pad_sm(b_sm_feat.torn_rim_mask).astype(np.uint8), k5, iterations=1) > 0) & (~bsm_fg_p)
+    b_sm_outer_ring = (cv2.dilate(_pad_sm(b_sm_feat.straight_outer_rim_mask).astype(np.uint8), k5, iterations=1) > 0) & (~bsm_fg_p)
+    b_sm_right_ring = (
+        (cv2.dilate(_pad_sm(b_sm_feat.right_outer_rim_mask).astype(np.uint8), k5, iterations=1) > 0) & (~bsm_fg_p)
+        if b_sm_feat.right_outer_rim_mask is not None
+        else None
+    )
+    b_sm_left_ring = (
+        (cv2.dilate(_pad_sm(b_sm_feat.left_outer_rim_mask).astype(np.uint8), k5, iterations=1) > 0) & (~bsm_fg_p)
+        if b_sm_feat.left_outer_rim_mask is not None
+        else None
+    )
     # Bridge interior lines/strokes past the 3.5px rim margin along line tangent so aligned rows fire cleanly
-    b_sm_line_near = _extend_line_mask_along_axis(b_sm_feat.line_mask, b_sm_feat.line_axis_deg, length_px=15, thickness_px=5) & (~b_sm_feat.fg_mask)
-    b_sm_stroke_near = (cv2.dilate(b_sm_feat.stroke_mask.astype(np.uint8), k13, iterations=1) > 0) & (~b_sm_feat.fg_mask)
+    b_sm_line_near = _extend_line_mask_along_axis(_pad_sm(b_sm_feat.line_mask), b_sm_feat.line_axis_deg, length_px=15, thickness_px=5) & (~bsm_fg_p)
+    b_sm_stroke_near = (cv2.dilate(_pad_sm(b_sm_feat.stroke_mask).astype(np.uint8), k9, iterations=1) > 0) & (~bsm_fg_p)
 
     coarse_candidates: list[tuple[float, float, int, int]] = []  # (score, ang, rel_dx_full, rel_dy_full)
     min_touch_s = max(10, int(round(36 * work_scale)))
@@ -628,14 +1107,18 @@ def find_best_attachment_fft_icp(
             if _axis_diff_180(b_sm_feat.line_axis_deg, p_sm_feat.line_axis_deg) > 6.5:
                 continue
 
-        # Pad base masks to prevent circular wrap-around
-        fh = _next_fast_len(hs + 2 * hp + 4)
-        fw = _next_fast_len(ws + 2 * wp + 4)
-        oy, ox = hp, wp
+        # Pad base masks to prevent circular wrap-around (accounting for sm_pad border on rings)
+        hs_p, ws_p = hs + 2 * sm_pad, ws + 2 * sm_pad
+        fh = _next_fast_len(hs_p + 2 * hp + 4)
+        fw = _next_fast_len(ws_p + 2 * wp + 4)
+        oy, ox = hp + sm_pad, wp + sm_pad
 
         def _pad(m: np.ndarray) -> np.ndarray:
             out = np.zeros((fh, fw), dtype=np.float32)
-            out[oy : oy + hs, ox : ox + ws] = m.astype(np.float32)
+            if m.shape == bsm_fg_p.shape:
+                out[oy - sm_pad : oy - sm_pad + hs_p, ox - sm_pad : ox - sm_pad + ws_p] = m.astype(np.float32)
+            else:
+                out[oy : oy + hs, ox : ox + ws] = m.astype(np.float32)
             return out
 
         pm_f = p_sm_feat.fg_mask.astype(np.float32)
@@ -643,7 +1126,7 @@ def find_best_attachment_fft_icp(
         po_f = p_sm_feat.straight_outer_rim_mask.astype(np.float32)
 
         # Restrict stroke/line correlation to boundary band so interior ink doesn't inflate overlap scores
-        seam_band = cv2.dilate(p_sm_feat.rim_mask.astype(np.uint8), k13, iterations=1) > 0
+        seam_band = cv2.dilate(p_sm_feat.rim_mask.astype(np.uint8), k9, iterations=1) > 0
         pl_f = (p_sm_feat.line_mask & seam_band).astype(np.float32)
         ps_f = (p_sm_feat.stroke_mask & seam_band).astype(np.float32)
 
@@ -652,12 +1135,21 @@ def find_best_attachment_fft_icp(
         tt_map = _fft_xcorr(_pad(b_sm_torn_ring), pt_f, fh, fw)
         to_map = _fft_xcorr(_pad(b_sm_torn_ring), po_f, fh, fw) + _fft_xcorr(_pad(b_sm_outer_ring), pt_f, fh, fw)
         oo_map = _fft_xcorr(_pad(b_sm_outer_ring), po_f, fh, fw)
+        # Directional left/right margin collision map in coarse FFT so bad outer-margin joins don't hog shortlist
+        margin_bad_map: np.ndarray | float = 0.0
+        if p_sm_feat.left_outer_rim_mask is not None and b_sm_right_ring is not None and np.any(p_sm_feat.left_outer_rim_mask):
+            pl_out = p_sm_feat.left_outer_rim_mask.astype(np.float32)
+            margin_bad_map = _fft_xcorr(_pad(b_sm_ring), pl_out, fh, fw)
+        if p_sm_feat.right_outer_rim_mask is not None and b_sm_left_ring is not None and np.any(p_sm_feat.right_outer_rim_mask):
+            pr_out = p_sm_feat.right_outer_rim_mask.astype(np.float32)
+            term_r = _fft_xcorr(_pad(b_sm_left_ring), pr_out, fh, fw)
+            margin_bad_map = term_r if isinstance(margin_bad_map, float) else (margin_bad_map + term_r)
         lh_map = _fft_xcorr(_pad(b_sm_line_near), pl_f, fh, fw) if np.any(pl_f > 0) and np.any(b_sm_line_near) else 0.0
         sh_map = _fft_xcorr(_pad(b_sm_stroke_near), ps_f, fh, fw) if np.any(ps_f > 0) and np.any(b_sm_stroke_near) else 0.0
 
-        # Valid translation slice: rel_dy in [-hp+2, hs-2], rel_dx in [-wp+2, ws-2]
-        y_end = min(fh, hs + hp)
-        x_end = min(fw, ws + wp)
+        # Valid translation slice: rel_dy in [-hp+2, hs+sm_pad], rel_dx in [-wp+2, ws+sm_pad]
+        y_end = min(fh, hs + hp + 2 * sm_pad)
+        x_end = min(fw, ws + wp + 2 * sm_pad)
         ov_v = ov_map[:y_end, :x_end]
         tc_v = touch_map[:y_end, :x_end]
         max_ov_s = max(6.0, max_ov_s_ratio * float(min(b_sm_feat.fg_area, p_sm_feat.fg_area)))
@@ -665,19 +1157,25 @@ def find_best_attachment_fft_icp(
         if not np.any(valid):
             continue
 
+        b_tf = float(np.count_nonzero(b_sm_feat.torn_rim_mask)) / float(max(1, np.count_nonzero(b_sm_feat.rim_mask)))
+        p_tf = float(np.count_nonzero(p_sm_feat.torn_rim_mask)) / float(max(1, np.count_nonzero(p_sm_feat.rim_mask)))
+        has_torn_any = (b_tf >= 0.45) and (p_tf >= 0.45)
+        oo_wt_s = 2.8 if has_torn_any else 0.15
+        to_wt_s = 7.5 if has_torn_any else 0.5
         sc_map = np.full((y_end, x_end), -1e18, dtype=np.float32)
         sc_map[valid] = (
             tt_map[:y_end, :x_end][valid] * 6.5
             + tc_v[valid] * 1.1
-            - to_map[:y_end, :x_end][valid] * 2.8
-            - oo_map[:y_end, :x_end][valid] * 0.8
+            - to_map[:y_end, :x_end][valid] * to_wt_s
+            - oo_map[:y_end, :x_end][valid] * oo_wt_s
+            - (margin_bad_map[:y_end, :x_end][valid] * 8.0 if isinstance(margin_bad_map, np.ndarray) else 0.0)
             - ov_v[valid] * 7.5
-            + (lh_map[:y_end, :x_end][valid] * 16.0 if isinstance(lh_map, np.ndarray) else 0.0)
-            + (sh_map[:y_end, :x_end][valid] * 14.0 if isinstance(sh_map, np.ndarray) else 0.0)
+            + (lh_map[:y_end, :x_end][valid] * 15.0 if isinstance(lh_map, np.ndarray) else 0.0)
+            + (sh_map[:y_end, :x_end][valid] * 11.0 if isinstance(sh_map, np.ndarray) else 0.0)
         )
 
-        # Penalize placements that explode bounding-box area far beyond actual union area
-        peaks = _pick_diverse_peaks(sc_map, top_k=3, min_sep_px=max(10, int(round(20 * work_scale))))
+        # Pick diverse peaks per angle so valid torn seams compete alongside straight margins
+        peaks = _pick_diverse_peaks(sc_map, top_k=4, min_sep_px=max(10, int(round(20 * work_scale))))
         for p_val, px, py in peaks:
             rel_dx_s = px - ox
             rel_dy_s = py - oy
@@ -692,7 +1190,7 @@ def find_best_attachment_fft_icp(
     if not coarse_candidates:
         return None
 
-    # Deduplicate spatially close coarse poses across adjacent angles, keep top 4 distinct
+    # Deduplicate spatially close coarse poses across adjacent angles, keep top 3 distinct
     coarse_candidates.sort(key=lambda item: -item[0])
     shortlist: list[tuple[float, float, int, int]] = []
     for item in coarse_candidates:
@@ -713,17 +1211,27 @@ def find_best_attachment_fft_icp(
         return out
 
     kf5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    kf21 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
+    kf15 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
 
     bf_fg = _pad_full(base_feat_full.fg_mask)
     bf_ring = (cv2.dilate(bf_fg.astype(np.uint8), kf5, iterations=1) > 0) & (~bf_fg)
     bf_torn = (cv2.dilate(_pad_full(base_feat_full.torn_rim_mask).astype(np.uint8), kf5, iterations=1) > 0) & (~bf_fg)
     bf_outer = (cv2.dilate(_pad_full(base_feat_full.straight_outer_rim_mask).astype(np.uint8), kf5, iterations=1) > 0) & (~bf_fg)
+    bf_left_ring = (
+        (cv2.dilate(_pad_full(base_feat_full.left_outer_rim_mask).astype(np.uint8), kf5, iterations=1) > 0) & (~bf_fg)
+        if base_feat_full.left_outer_rim_mask is not None
+        else None
+    )
+    bf_right_ring = (
+        (cv2.dilate(_pad_full(base_feat_full.right_outer_rim_mask).astype(np.uint8), kf5, iterations=1) > 0) & (~bf_fg)
+        if base_feat_full.right_outer_rim_mask is not None
+        else None
+    )
     # Extrapolate base ruled lines strictly along their axis past the seam gap to hit part interior lines cleanly
     bf_line_near = _extend_line_mask_along_axis(
         _pad_full(base_feat_full.line_mask), base_feat_full.line_axis_deg, length_px=29, thickness_px=5
     ) & (~bf_fg)
-    bf_stroke_near = (cv2.dilate(_pad_full(base_feat_full.stroke_mask).astype(np.uint8), kf21, iterations=1) > 0) & (~bf_fg)
+    bf_stroke_near = (cv2.dilate(_pad_full(base_feat_full.stroke_mask).astype(np.uint8), kf15, iterations=1) > 0) & (~bf_fg)
 
     bf_feat = SurfaceFeatures(
         fg_mask=bf_fg,
@@ -735,25 +1243,36 @@ def find_best_attachment_fft_icp(
         torn_rim_mask=np.zeros((1, 1), dtype=bool),
         straight_outer_rim_mask=np.zeros((1, 1), dtype=bool),
         fg_area=base_feat_full.fg_area,
+        has_left_margin_cue=base_feat_full.has_left_margin_cue,
+        ink_rays=base_feat_full.ink_rays,
+        line_phase_offsets=base_feat_full.line_phase_offsets,
     )
 
     best_full: tuple[float, float, int, int, np.ndarray, SurfaceFeatures, np.ndarray, np.ndarray] | None = None
+    rot_feat_cache: dict[float, tuple[np.ndarray, SurfaceFeatures, np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    def _get_rot_feat(ang_val: float) -> tuple[np.ndarray, SurfaceFeatures, np.ndarray, np.ndarray, np.ndarray]:
+        rk = round(ang_val, 1)
+        if rk not in rot_feat_cache:
+            pr = _rotate_rgba_and_crop(part_rgba, ang_val)
+            pbgr = cv2.cvtColor(pr[:, :, :3], cv2.COLOR_RGB2BGR)
+            pf = extract_surface_features(pbgr, pr[:, :, 3] > 0, extract_rays=True)
+            sbf = cv2.dilate(pf.rim_mask.astype(np.uint8), kf15, iterations=1) > 0
+            rot_feat_cache[rk] = (pr, pf, pf.line_mask & sbf, pf.stroke_mask & sbf, pf.stroke_mask & (~pf.line_mask))
+        return rot_feat_cache[rk]
+
     for _, ang0, dx0, dy0 in shortlist:
-        for da in (-1.2, 0.0, 1.2):
+        for da in (-1.0, 0.0, 1.0):
             ang = ang0 + da
-            p_rot = _rotate_rgba_and_crop(part_rgba, ang)
-            p_bgr = cv2.cvtColor(p_rot[:, :, :3], cv2.COLOR_RGB2BGR)
-            p_feat = extract_surface_features(p_bgr, p_rot[:, :, 3] > 0)
+            p_rot, p_feat, p_line_seam, p_stroke_seam, p_text_only = _get_rot_feat(ang)
             if bf_feat.line_axis_deg is not None and p_feat.line_axis_deg is not None:
                 if _axis_diff_180(bf_feat.line_axis_deg, p_feat.line_axis_deg) > 5.5:
                     continue
-            seam_band_f = cv2.dilate(p_feat.rim_mask.astype(np.uint8), kf21, iterations=1) > 0
-            p_line_seam = p_feat.line_mask & seam_band_f
-            p_stroke_seam = p_feat.stroke_mask & seam_band_f
 
-            # Stride-3 search around projected FFT pose (fast + broad basin)
-            for ddy in range(-9, 10, 3):
-                for ddx in range(-9, 10, 3):
+            # Stride-4 search across +-12px around projected FFT pose (fast + broad basin)
+            local_best: tuple[float, int, int] | None = None
+            for ddy in range(-12, 13, 4):
+                for ddx in range(-12, 13, 4):
                     sc = _score_pose_fullres(
                         b_feat=bf_feat,
                         b_ring=bf_ring,
@@ -769,27 +1288,60 @@ def find_best_attachment_fft_icp(
                         rel_dy=dy0 + ddy,
                         w1=w1,
                         h1=h1,
-                        max_ov_ratio=max_ov_ratio,
+                        max_ov_ratio=max(max_ov_ratio, 0.022),
+                        b_left_ring=bf_left_ring,
+                        b_right_ring=bf_right_ring,
+                        check_pocket_wide=False,
                     )
-                    if sc is not None and (best_full is None or sc > best_full[0]):
-                        best_full = (sc, ang, dx0 + ddx, dy0 + ddy, p_rot, p_feat, p_line_seam, p_stroke_seam)
+                    if sc is not None and (local_best is None or float(sc) > local_best[0]):
+                        local_best = (float(sc), dx0 + ddx, dy0 + ddy)
+
+            if local_best is None:
+                continue
+            l_sc, l_dx, l_dy = local_best
+            # Score directional non-ruled ink rays (e.g. diagonal X cross-outs) & text-baseline continuation
+            ray_sc, _, _ = _score_ink_rays(
+                bf_feat.ink_rays, p_feat.ink_rays, bf_fg, p_feat.fg_mask, b_pad, l_dx, l_dy
+            )
+            txt_corr = _score_text_baseline_corr(base_text_only, p_text_only, l_dx, l_dy)
+            # Re-check exact score with wide 45px pocket check once per angle winner
+            wide_sc = _score_pose_fullres(
+                b_feat=bf_feat,
+                b_ring=bf_ring,
+                b_torn_ring=bf_torn,
+                b_outer_ring=bf_outer,
+                b_line_near=bf_line_near,
+                b_stroke_near=bf_stroke_near,
+                p_feat=p_feat,
+                p_line_seam=p_line_seam,
+                p_stroke_seam=p_stroke_seam,
+                b_pad=b_pad,
+                rel_dx=l_dx,
+                rel_dy=l_dy,
+                w1=w1,
+                h1=h1,
+                max_ov_ratio=max(max_ov_ratio, 0.022),
+                b_left_ring=bf_left_ring,
+                b_right_ring=bf_right_ring,
+                check_pocket_wide=True,
+            )
+            if wide_sc is None:
+                continue
+            total_sc = float(wide_sc) + ray_sc + txt_corr * 150.0
+            if best_full is None or total_sc > best_full[0]:
+                best_full = (total_sc, ang, l_dx, l_dy, p_rot, p_feat, p_line_seam, p_stroke_seam)
 
     if best_full is None:
         return None
 
-    # Final sub-degree (+-0.6 deg) and 1-pixel precision polish around the global winner
+    # Final sub-degree (+-0.6 deg) and 1-pixel precision polish (+-3px) around the global winner
     b_sc, b_ang, b_dx, b_dy, b_prot, b_pfeat, b_pls, b_pss = best_full
     for da in (-0.6, 0.6):
         ang = b_ang + da
-        p_rot = _rotate_rgba_and_crop(part_rgba, ang)
-        p_bgr = cv2.cvtColor(p_rot[:, :, :3], cv2.COLOR_RGB2BGR)
-        p_feat = extract_surface_features(p_bgr, p_rot[:, :, 3] > 0)
+        p_rot, p_feat, p_ls, p_ss, p_text_only = _get_rot_feat(ang)
         if bf_feat.line_axis_deg is not None and p_feat.line_axis_deg is not None:
             if _axis_diff_180(bf_feat.line_axis_deg, p_feat.line_axis_deg) > 5.5:
                 continue
-        seam_band_f = cv2.dilate(p_feat.rim_mask.astype(np.uint8), kf21, iterations=1) > 0
-        p_ls = p_feat.line_mask & seam_band_f
-        p_ss = p_feat.stroke_mask & seam_band_f
         for ddy in range(-2, 3, 2):
             for ddx in range(-2, 3, 2):
                 sc = _score_pose_fullres(
@@ -807,12 +1359,23 @@ def find_best_attachment_fft_icp(
                     rel_dy=b_dy + ddy,
                     w1=w1,
                     h1=h1,
-                    max_ov_ratio=max_ov_ratio,
+                    max_ov_ratio=max(max_ov_ratio, 0.022),
+                    b_left_ring=bf_left_ring,
+                    b_right_ring=bf_right_ring,
+                    check_pocket_wide=True,
                 )
-                if sc is not None and sc > b_sc:
-                    b_sc, b_ang, b_dx, b_dy = sc, ang, b_dx + ddx, b_dy + ddy
+                if sc is None:
+                    continue
+                ray_sc, _, _ = _score_ink_rays(
+                    bf_feat.ink_rays, p_feat.ink_rays, bf_fg, p_feat.fg_mask, b_pad, b_dx + ddx, b_dy + ddy
+                )
+                txt_corr = _score_text_baseline_corr(base_text_only, p_text_only, b_dx + ddx, b_dy + ddy)
+                tot = float(sc) + ray_sc + txt_corr * 150.0
+                if tot > b_sc:
+                    b_sc, b_ang, b_dx, b_dy = tot, ang, b_dx + ddx, b_dy + ddy
                     b_prot, b_pfeat, b_pls, b_pss = p_rot, p_feat, p_ls, p_ss
 
+    best_text_only = b_pfeat.stroke_mask & (~b_pfeat.line_mask)
     for ddy in range(-3, 4):
         for ddx in range(-3, 4):
             if ddx == 0 and ddy == 0:
@@ -832,21 +1395,50 @@ def find_best_attachment_fft_icp(
                 rel_dy=b_dy + ddy,
                 w1=w1,
                 h1=h1,
-                max_ov_ratio=max_ov_ratio,
+                max_ov_ratio=max(max_ov_ratio, 0.022),
+                b_left_ring=bf_left_ring,
+                b_right_ring=bf_right_ring,
+                check_pocket_wide=False,
             )
-            if sc is not None and sc > b_sc:
-                b_sc, b_dx, b_dy = sc, b_dx + ddx, b_dy + ddy
+            if sc is None:
+                continue
+            ray_sc, _, _ = _score_ink_rays(
+                bf_feat.ink_rays, b_pfeat.ink_rays, bf_fg, b_pfeat.fg_mask, b_pad, b_dx + ddx, b_dy + ddy
+            )
+            txt_corr = _score_text_baseline_corr(base_text_only, best_text_only, b_dx + ddx, b_dy + ddy)
+            tot = float(sc) + ray_sc + txt_corr * 150.0
+            if tot > b_sc:
+                b_sc, b_dx, b_dy = tot, b_dx + ddx, b_dy + ddy
 
-    # Extract diagnostic seam metrics + blank-scrap paper tone & ruled-line phase bonus for merge ranking
-    dx_c, dy_c = b_pad + b_dx, b_pad + b_dy
-    hp, wp = b_pfeat.fg_mask.shape
-    y0, y1 = max(0, dy_c), min(ch_f, dy_c + hp)
-    x0, x1 = max(0, dx_c), min(cw_f, dx_c + wp)
-    sy0, sy1 = y0 - dy_c, y0 - dy_c + (y1 - y0)
-    sx0, sx1 = x0 - dx_c, x0 - dx_c + (x1 - x0)
-    sub_pm = b_pfeat.fg_mask[sy0:sy1, sx0:sx1]
-    sub_pt = b_pfeat.torn_rim_mask[sy0:sy1, sx0:sx1]
-
+    # Extract final authoritative seam metrics & paper tone bonus
+    final_eval = _score_pose_fullres(
+        b_feat=bf_feat,
+        b_ring=bf_ring,
+        b_torn_ring=bf_torn,
+        b_outer_ring=bf_outer,
+        b_line_near=bf_line_near,
+        b_stroke_near=bf_stroke_near,
+        p_feat=b_pfeat,
+        p_line_seam=b_pls,
+        p_stroke_seam=b_pss,
+        b_pad=b_pad,
+        rel_dx=b_dx,
+        rel_dy=b_dy,
+        w1=w1,
+        h1=h1,
+        max_ov_ratio=max(max_ov_ratio, 0.022),
+        b_left_ring=bf_left_ring,
+        b_right_ring=bf_right_ring,
+        check_pocket_wide=True,
+        return_details=True,
+    )
+    if final_eval is None or not isinstance(final_eval, tuple):
+        return None
+    final_base_sc, details = final_eval
+    ray_sc_f, ray_hits, ray_misses = _score_ink_rays(
+        bf_feat.ink_rays, b_pfeat.ink_rays, bf_fg, b_pfeat.fg_mask, b_pad, b_dx, b_dy
+    )
+    text_corr_f = _score_text_baseline_corr(base_text_only, best_text_only, b_dx, b_dy)
     tone_score = compute_seam_paper_tone_score(
         base_bgr,
         base_feat_full.fg_mask,
@@ -855,34 +1447,22 @@ def find_best_attachment_fft_icp(
         b_dx,
         b_dy,
     )
-    phase_score = 0.0
-    if (
-        base_feat_full.line_axis_deg is not None
-        and b_pfeat.line_axis_deg is not None
-        and base_feat_full.line_spacing_px is not None
-        and b_pfeat.line_spacing_px is not None
-    ):
-        sp_ratio = min(base_feat_full.line_spacing_px, b_pfeat.line_spacing_px) / max(
-            base_feat_full.line_spacing_px, b_pfeat.line_spacing_px, 1.0
-        )
-        if sp_ratio >= 0.78:
-            b_offs = extract_line_phase_offsets(base_feat_full.line_mask, base_feat_full.line_axis_deg)
-            p_offs = extract_line_phase_offsets(b_pfeat.line_mask, base_feat_full.line_axis_deg)
-            avg_sp = 0.5 * (base_feat_full.line_spacing_px + b_pfeat.line_spacing_px)
-            phase_score = compute_ruled_line_phase_score(
-                b_offs, p_offs, avg_sp, base_feat_full.line_axis_deg, b_dx, b_dy
-            )
 
-    final_score = float(b_sc) + tone_score * 55.0 + phase_score * 65.0
+    final_score = float(final_base_sc) + ray_sc_f + text_corr_f * 150.0 + tone_score * 75.0
     metrics = {
-        "score": final_score,
-        "angle_deg": float(b_ang),
-        "touch_px": float(int(np.count_nonzero(bf_ring[y0:y1, x0:x1] & sub_pm))),
-        "torn_torn_px": float(int(np.count_nonzero(bf_torn[y0:y1, x0:x1] & sub_pt))),
-        "line_hits": float(int(np.count_nonzero(bf_line_near[y0:y1, x0:x1] & b_pls[sy0:sy1, sx0:sx1]))),
-        "stroke_hits": float(int(np.count_nonzero(bf_stroke_near[y0:y1, x0:x1] & b_pss[sy0:sy1, sx0:sx1]))),
-        "overlap_px": float(int(np.count_nonzero(bf_fg[y0:y1, x0:x1] & sub_pm))),
-        "tone_score": float(tone_score),
-        "line_phase_score": float(phase_score),
+        "score": round(final_score, 2),
+        "angle_deg": round(float(b_ang), 2),
+        "touch_px": details["touch_px"],
+        "torn_torn_px": details["torn_torn_px"],
+        "line_hits": details["line_hits"],
+        "stroke_hits": details["stroke_hits"],
+        "overlap_px": details["overlap_px"],
+        "tone_score": round(float(tone_score), 3),
+        "line_phase_score": round(details["line_phase_score"], 3),
+        "ray_hits": float(ray_hits),
+        "ray_misses": float(ray_misses),
+        "text_corr": round(float(text_corr_f), 3),
+        "margin_penalty": round(details["margin_penalty"], 1),
+        "pocket_px": details["pocket_px"],
     }
     return b_prot, b_dx, b_dy, final_score, metrics

@@ -11,6 +11,7 @@ import {
   Users,
   KeyRound,
   ShieldCheck,
+  FlaskConical,
 } from 'lucide-react';
 import { useAuth } from '../../app/providers/AuthProvider';
 
@@ -18,6 +19,7 @@ const navItems = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, ready: true },
   { to: '/projects', label: 'My Projects', icon: FolderKanban, ready: true },
   { to: '/new', label: 'New Reconstruction', icon: PlusSquare, ready: true },
+  { to: '/v2', label: 'V2', icon: FlaskConical, ready: true, badge: 'NEW' },
   { to: '/teams', label: 'Teams & Reviews', icon: Users, ready: true },
   { to: '/billing', label: 'Billing & Usage', icon: CreditCard, ready: true },
   { to: '/developer', label: 'API Keys & Docs', icon: KeyRound, ready: true },
@@ -70,6 +72,11 @@ export function AppLayout() {
                   <Icon className="h-4 w-4" />
                   {item.label}
                 </span>
+                {'badge' in item && item.badge && (
+                  <span className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                    {item.badge}
+                  </span>
+                )}
                 {!item.ready && (
                   <span className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
                     Soon

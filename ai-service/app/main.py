@@ -21,6 +21,7 @@ from app.api.reconstruction import router as reconstruction_router
 from app.api.rendering import router as rendering_router
 from app.api.restoration_content import router as restoration_content_router
 from app.api.segmentation import router as segmentation_router
+from app.api.v2 import router as v2_router
 from app.config import get_settings
 from app.logging_config import configure_logging, correlation_id_var
 
@@ -117,6 +118,7 @@ def create_app() -> FastAPI:
     application.include_router(health_router)
     application.include_router(processing_router)
     application.include_router(segmentation_router)
+    application.include_router(v2_router)
     application.include_router(features_router)
     application.include_router(matching_router)
     application.include_router(reconstruction_router)

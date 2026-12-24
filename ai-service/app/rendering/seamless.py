@@ -924,13 +924,16 @@ def stitch_component_composites(
             )
 
     effective_bridge = max(bridge_micro_gaps_px, 6)
-    pair_cache: dict[tuple[int, int], tuple[float, np.ndarray, int, int, dict[str, float]] | None] = {}
+    pair_cache: dict[tuple[tuple[str, ...], tuple[str, ...]], tuple[float, np.ndarray, int, int, dict[str, float]] | None] = {}
 
-    def _eval_pair(a: tuple[int, np.ndarray, float | None, int], b: tuple[int, np.ndarray, float | None, int]):
+    def _eval_pair_members(
+        a: tuple[int, np.ndarray, float | None, int, tuple[str, ...]],
+        b: tuple[int, np.ndarray, float | None, int, tuple[str, ...]],
+    ):
         # Prefer larger / OCR-oriented part as base
         if (a[2] is not None, a[3]) < (b[2] is not None, b[3]):
             a, b = b, a
-        key = (a[0], b[0])
+        key = (a[4], b[4])
         if key not in pair_cache:
             from app.rendering.contour_align import find_best_attachment_fft_icp
 
@@ -941,7 +944,7 @@ def stitch_component_composites(
                 orient_prealigned=both_oriented,
                 base_orient_deg=a[2],
                 part_orient_deg=b[2],
-                max_ov_ratio=0.018,
+                max_ov_ratio=0.022,
             )
             if match is None:
                 pair_cache[key] = None
@@ -952,80 +955,420 @@ def stitch_component_composites(
                 bw = max(w1, rdx + w2) - min(0, rdx)
                 bh = max(h1, rdy + h2) - min(0, rdy)
                 fill = float(a[3] + b[3]) / float(max(1, bw * bh))
-                # Rank merges strictly by physical torn-seam + ruled-line + stroke lock with mild compactness tie-breaker
                 rank = msc + fill * 180.0
                 pair_cache[key] = (rank, part_rot, rdx, rdy, metrics)
-        res = pair_cache[key]
-        return (a, b, res)
+        return (a, b, pair_cache[key])
 
-    merge_num = 1
-    while len(parts) > 1:
-        best_merge: tuple[float, int, int, np.ndarray, int, int, dict[str, float], tuple[int, np.ndarray, float | None, int], tuple[int, np.ndarray, float | None, int]] | None = None
-        for i in range(len(parts)):
-            for j in range(i + 1, len(parts)):
-                base_item, part_item, cached = _eval_pair(parts[i], parts[j])
-                if cached is None:
+    # Adaptive Beam Search width scaled dynamically by cluster count K (zero hardcoded piece counts)
+    # Kept crisp (2x2 for K<=10, greedy for K>10) + wall-clock budget so 1-Click Auto-Assemble stays fast!
+    import time as _time
+
+    k_init = len(parts)
+    beam_width = 2 if k_init <= 10 else 1
+    branch_top_k = 2 if beam_width >= 2 else 1
+    beam_deadline = _time.perf_counter() + 20.0
+
+    # State representation: (cum_score, active_parts, history_frames, labels_map)
+    # Each part tuple carries canonical sorted original cluster IDs so pair_cache hits across beam branches.
+    init_parts = [(p[0], p[1], p[2], p[3], (part_labels[p[0]],)) for p in parts]
+    beam_states: list[tuple[float, list[tuple[int, np.ndarray, float | None, int, tuple[str, ...]]], list[tuple[str, str, str, bytes, dict[str, float]]], dict[int, str], int]] = [
+        (0.0, init_parts, [], dict(part_labels), next_id)
+    ]
+
+    def _state_objective(cum_sc: float, cur_parts: list[tuple[int, np.ndarray, float | None, int, tuple[str, ...]]]) -> float:
+        if len(cur_parts) == 1:
+            rgba = cur_parts[0][1]
+            h, w = rgba.shape[:2]
+            fg = int(np.count_nonzero(rgba[:, :, 3] > 0))
+            fill = float(fg) / float(max(1, h * w))
+            aspect = max(w / max(1, h), h / max(1, w))
+            aspect_pen = max(0.0, (aspect - 2.6) * 260.0)
+            return cum_sc + fill * 420.0 - aspect_pen
+        return cum_sc
+
+    # Merge step loop: every iteration shrinks cluster count by 1 across all active beam states
+    for merge_num in range(1, k_init):
+        next_states: dict[tuple[tuple[str, ...], ...], tuple[float, list[tuple[int, np.ndarray, float | None, int, tuple[str, ...]]], list[tuple[str, str, str, bytes, dict[str, float]]], dict[int, str], int]] = {}
+        progressed = False
+
+        for cum_sc, cur_parts, cur_frames, cur_labels, cur_next_id in beam_states:
+            if len(cur_parts) <= 1:
+                sig = tuple(sorted(p[4] for p in cur_parts))
+                if sig not in next_states or _state_objective(cum_sc, cur_parts) > _state_objective(next_states[sig][0], next_states[sig][1]):
+                    next_states[sig] = (cum_sc, cur_parts, cur_frames, cur_labels, cur_next_id)
+                continue
+
+            # Evaluate all distinct cluster pairs (reusing memoized FFT-ICP results)
+            pair_cands: list[tuple[float, int, int, np.ndarray, int, int, dict[str, float], tuple[int, np.ndarray, float | None, int, tuple[str, ...]], tuple[int, np.ndarray, float | None, int, tuple[str, ...]]]] = []
+            for i in range(len(cur_parts)):
+                for j in range(i + 1, len(cur_parts)):
+                    base_item, part_item, cached = _eval_pair_members(cur_parts[i], cur_parts[j])
+                    if cached is None:
+                        continue
+                    rank, part_rot, rdx, rdy, metrics = cached
+                    pair_cands.append((rank, i, j, part_rot, rdx, rdy, metrics, base_item, part_item))
+
+            if not pair_cands:
+                # Side-by-side non-overlapping fallback when remaining clusters cannot attach cleanly
+                sig = tuple(sorted(p[4] for p in cur_parts))
+                if sig not in next_states:
+                    next_states[sig] = (cum_sc, cur_parts, cur_frames, cur_labels, cur_next_id)
+                continue
+
+            progressed = True
+            pair_cands.sort(key=lambda item: -item[0])
+            eff_k = 1 if _time.perf_counter() >= beam_deadline else branch_top_k
+            # Always explore the #1 greedy pair first, plus top diverse alternative when budget allows
+            for rank, idx_i, idx_j, part_rot, rdx, rdy, metrics, base_item, part_item in pair_cands[:eff_k]:
+                merged_members = tuple(sorted(base_item[4] + part_item[4]))
+                remove_set = {idx_i, idx_j}
+                rem_parts = [p for k, p in enumerate(cur_parts) if k not in remove_set]
+                cand_sig = tuple(sorted([p[4] for p in rem_parts] + [merged_members]))
+                new_cum = cum_sc + rank
+                # Skip strictly dominated duplicate cluster partitions before running blending
+                if cand_sig in next_states and new_cum <= next_states[cand_sig][0]:
                     continue
-                rank, part_rot, rdx, rdy, metrics = cached
-                if best_merge is None or rank > best_merge[0]:
-                    best_merge = (rank, i, j, part_rot, rdx, rdy, metrics, base_item, part_item)
 
-        if best_merge is None:
-            # Side-by-side non-overlapping fallback when remaining clusters cannot attach cleanly
-            parts.sort(key=lambda item: -item[3])
-            base_rgba = parts[0][1]
-            for _, p_rgba, _, _ in parts[1:]:
-                h1, w1 = base_rgba.shape[:2]
-                h2, w2 = p_rgba.shape[:2]
-                out_w, out_h = w1 + w2 + 24, max(h1, h2)
-                canvas = np.zeros((out_h, out_w, 4), dtype=np.uint8)
-                canvas[:h1, :w1] = base_rgba
-                canvas[:h2, w1 + 24 : w1 + 24 + w2] = p_rgba
-                base_rgba = canvas
-            return base_rgba
+                merged_rgba = _merge_two_composites(
+                    base_item[1],
+                    part_rot,
+                    rdx,
+                    rdy,
+                    equalize_exposure=equalize_exposure,
+                    feather_radius_px=feather_radius_px,
+                    bridge_micro_gaps_px=effective_bridge,
+                )
+                merged_orient = base_item[2] if base_item[2] is not None else part_item[2]
+                if merged_orient is not None:
+                    merged_orient = 0.0
+                merged_area = int(np.count_nonzero(merged_rgba[:, :, 3] > 0))
+                new_labels = dict(cur_labels)
+                lbl_a = new_labels.get(base_item[0], f"P{base_item[0]}")
+                lbl_b = new_labels.get(part_item[0], f"P{part_item[0]}")
+                new_labels[cur_next_id] = f"M{merge_num}"
 
-        _, idx_i, idx_j, part_rot, rdx, rdy, metrics, base_item, part_item = best_merge
-        merged_rgba = _merge_two_composites(
-            base_item[1],
-            part_rot,
-            rdx,
-            rdy,
+                new_frames = list(cur_frames)
+                if step_frames is not None:
+                    snap_png = _encode_step_snapshot_png(merged_rgba)
+                    if snap_png:
+                        ang_v = metrics.get("angle_deg", 0.0)
+                        ov_v = metrics.get("overlap_px", 0.0)
+                        stk_v = metrics.get("stroke_hits", 0.0)
+                        tt_v = metrics.get("torn_torn_px", 0.0)
+                        ph_v = metrics.get("line_phase_score", 0.0)
+                        ray_v = metrics.get("ray_hits", 0.0)
+                        pk_v = metrics.get("pocket_px", 0.0)
+                        sc_v = metrics.get("score", 0.0)
+                        new_frames.append(
+                            (
+                                "merge_step",
+                                f"Merge {merge_num}: {lbl_a} + {lbl_b}",
+                                (
+                                    f"Aligned at {ang_v:+.1f}° • torn-rim {tt_v:.0f} px • "
+                                    f"phase {ph_v:+.2f} • rays {ray_v:.0f} • pocket {pk_v:.0f} px • "
+                                    f"stroke {stk_v:.0f} • overlap {ov_v:.0f} px • score {sc_v:.1f}"
+                                ),
+                                snap_png,
+                                metrics,
+                            )
+                        )
+
+                new_parts = rem_parts + [(cur_next_id, merged_rgba, merged_orient, merged_area, merged_members)]
+                next_states[cand_sig] = (new_cum, new_parts, new_frames, new_labels, cur_next_id + 1)
+
+        if not next_states:
+            break
+        ranked_states = sorted(
+            next_states.values(),
+            key=lambda st: -_state_objective(st[0], st[1]),
+        )
+        beam_states = ranked_states[:beam_width]
+        if not progressed:
+            break
+
+    # Pick winning state by final sheet objective (cumulative seam quality + rectangularity - extreme aspect)
+    _, win_parts, win_frames, _, _ = max(beam_states, key=lambda st: _state_objective(st[0], st[1]))
+    if step_frames is not None:
+        step_frames.extend(win_frames)
+
+    if len(win_parts) == 1:
+        return win_parts[0][1]
+
+    # Side-by-side non-overlapping fallback when remaining clusters cannot attach cleanly
+    win_parts.sort(key=lambda item: -item[3])
+    base_rgba = win_parts[0][1]
+    for _, p_rgba, _, _, _ in win_parts[1:]:
+        h1, w1 = base_rgba.shape[:2]
+        h2, w2 = p_rgba.shape[:2]
+        out_w, out_h = w1 + w2 + 24, max(h1, h2)
+        canvas = np.zeros((out_h, out_w, 4), dtype=np.uint8)
+        canvas[:h1, :w1] = base_rgba
+        canvas[:h2, w1 + 24 : w1 + 24 + w2] = p_rgba
+        base_rgba = canvas
+    return base_rgba
+
+
+def stitch_multiseed_region_growing(
+    raw_items: list[tuple[str, list[SeamLayer], float | None]],
+    canvas_w: int,
+    canvas_h: int,
+    *,
+    seam_refine_px: int = 3,
+    equalize_exposure: bool = True,
+    feather_radius_px: float = 2.5,
+    bridge_micro_gaps_px: int = 5,
+    step_frames: list[tuple[str, str, str, bytes, dict[str, float]]] | None = None,
+    max_total_seconds: float = 55.0,
+) -> np.ndarray:
+    """Option B: Multi-Seed Iterative Region-Growing across raw N pieces (written-first, blank-last).
+
+    Tries the top cue-rich anchor seeds (3 for N<=10, 2 for N<=20, 1 for N>20), grows one unified
+    page by repeatedly attaching the single best-matching remaining piece using all contour_align v2
+    signals (torn rim, left-margin guard, ruled-line phase, diagonal ink rays, text baseline, wide
+    pocket penalty), and returns the highest-scoring compact page.
+    """
+    import time as _time
+    from app.rendering.contour_align import extract_surface_features, find_best_attachment_fft_icp
+
+    t_start = _time.perf_counter()
+    deadline = t_start + max(15.0, float(max_total_seconds))
+
+    pieces: list[dict[str, object]] = []
+    for label, layers, orient_deg in raw_items:
+        if not layers:
+            continue
+        comp_rgba = build_seamless_rgba_composite(
+            layers,
+            canvas_w,
+            canvas_h,
+            seam_refine_px=seam_refine_px,
             equalize_exposure=equalize_exposure,
             feather_radius_px=feather_radius_px,
-            bridge_micro_gaps_px=effective_bridge,
+            bridge_micro_gaps_px=bridge_micro_gaps_px,
         )
-        merged_orient = base_item[2] if base_item[2] is not None else part_item[2]
-        if merged_orient is not None:
-            merged_orient = 0.0
-        merged_area = int(np.count_nonzero(merged_rgba[:, :, 3] > 0))
-        lbl_a = part_labels.get(base_item[0], f"P{base_item[0]}")
-        lbl_b = part_labels.get(part_item[0], f"P{part_item[0]}")
-        part_labels[next_id] = f"M{merge_num}"
+        tight = crop_rgba_to_content(comp_rgba, padding_px=2)
+        if orient_deg is not None:
+            tight = _rotate_rgba_free(tight, -float(orient_deg))
+        fg = tight[:, :, 3] > 0
+        area = int(np.count_nonzero(fg))
+        if area <= 0:
+            continue
+
+        bgr = cv2.cvtColor(tight[:, :, :3], cv2.COLOR_RGB2BGR)
+        feat = extract_surface_features(bgr, fg, extract_rays=True)
+        text_ink = feat.stroke_mask & (~feat.line_mask)
+        ink_density = float(np.count_nonzero(text_ink)) / float(max(1, area))
+        torn_px = int(np.count_nonzero(feat.torn_rim_mask))
+        ray_cnt = len(feat.ink_rays)
+        has_ocr = orient_deg is not None
+        is_rich = has_ocr or (ink_density >= 0.022) or (ray_cnt >= 1)
+        richness = (
+            (220.0 if has_ocr else 0.0)
+            + min(180.0, ink_density * 2600.0)
+            + min(180.0, float(ray_cnt) * 55.0)
+            + min(140.0, float(torn_px) * 0.22)
+            + (90.0 if feat.has_left_margin_cue else 0.0)
+            + min(90.0, float(area) / 1400.0)
+        )
+        pieces.append(
+            {
+                "id": len(pieces),
+                "label": label,
+                "rgba": tight,
+                "orient": orient_deg,
+                "area": area,
+                "ink_density": ink_density,
+                "ray_cnt": ray_cnt,
+                "is_rich": is_rich,
+                "richness": richness,
+            }
+        )
+
+    if not pieces:
+        return np.zeros((canvas_h, canvas_w, 4), dtype=np.uint8)
+    if len(pieces) == 1:
+        return pieces[0]["rgba"]  # type: ignore[return-value]
+
+    # Sort descending by cue richness: rich anchor seeds first, blank scraps last
+    pieces.sort(key=lambda p: -float(p["richness"]))  # type: ignore[arg-type]
+    n_pieces = len(pieces)
+    num_seeds = min(n_pieces, 3 if n_pieces <= 10 else (2 if n_pieces <= 20 else 1))
+    effective_bridge = max(bridge_micro_gaps_px, 6)
+
+    # Memoize FFT-ICP alignments keyed by (sorted member labels in growing composite, piece id)
+    pair_cache: dict[tuple[tuple[str, ...], int], tuple[np.ndarray, int, int, float, dict[str, float]] | None] = {}
+
+    if step_frames is not None:
+        grid_png = _render_clusters_grid_png(
+            [(str(p["label"]), p["rgba"], p["orient"]) for p in pieces]  # type: ignore[misc]
+        )
+        if grid_png:
+            rich_cnt = sum(1 for p in pieces if p["is_rich"])
+            step_frames.append(
+                (
+                    "clusters_initial",
+                    f"Loaded {n_pieces} Raw Piece(s) ({rich_cnt} cue-rich)",
+                    "Option B Multi-Seed Region-Growing: tries top anchor seeds, attaches written pieces first and blank scraps last.",
+                    grid_png,
+                    {"cluster_count": float(n_pieces), "rich_count": float(rich_cnt)},
+                )
+            )
+
+    best_overall: tuple[float, str, np.ndarray, list[tuple[str, str, str, bytes, dict[str, float]]]] | None = None
+
+    for seed_rank in range(num_seeds):
+        if seed_rank > 0 and _time.perf_counter() >= deadline:
+            break
+
+        seed = pieces[seed_rank]
+        growing_rgba: np.ndarray = seed["rgba"]  # type: ignore[assignment]
+        growing_orient: float | None = seed["orient"]  # type: ignore[assignment]
+        if growing_orient is not None:
+            growing_orient = 0.0
+        growing_members: tuple[str, ...] = (str(seed["label"]),)
+        remaining = [p for i, p in enumerate(pieces) if i != seed_rank]
+
+        cum_score = 0.0
+        total_pocket_px = 0.0
+        total_ray_misses = 0.0
+        unmatched_pieces: list[dict[str, object]] = []
+        seed_frames: list[tuple[str, str, str, bytes, dict[str, float]]] = []
 
         if step_frames is not None:
-            snap_png = _encode_step_snapshot_png(merged_rgba)
-            if snap_png:
-                ang_v = metrics.get("angle_deg", 0.0)
-                ov_v = metrics.get("overlap_px", 0.0)
-                stk_v = metrics.get("stroke_hits", 0.0)
-                tt_v = metrics.get("torn_torn_px", 0.0)
-                sc_v = metrics.get("score", 0.0)
-                step_frames.append(
+            seed_snap = _encode_step_snapshot_png(growing_rgba)
+            if seed_snap:
+                seed_frames.append(
                     (
                         "merge_step",
-                        f"Merge {merge_num}: {lbl_a} + {lbl_b}",
-                        f"Aligned at {ang_v:+.1f}° • torn-rim {tt_v:.0f} px • stroke hits {stk_v:.0f} • overlap {ov_v:.0f} px • score {sc_v:.1f}",
-                        snap_png,
-                        metrics,
+                        f"Seed Anchor: {seed['label']}",
+                        f"Started region-growing from {seed['label']} (richness {float(seed['richness']):.0f}, rays {int(seed['ray_cnt'])}).",
+                        seed_snap,
+                        {"richness": float(seed["richness"]), "ray_cnt": float(seed["ray_cnt"])},
                     )
                 )
 
-        # Drop merged indices and append newly merged composite cleanly
-        remove_set = {idx_i, idx_j}
-        parts = [p for k, p in enumerate(parts) if k not in remove_set]
-        parts.append((next_id, merged_rgba, merged_orient, merged_area))
-        next_id += 1
-        merge_num += 1
+        step_num = 1
+        while remaining:
+            rich_rem = [p for p in remaining if p["is_rich"]]
+            # Stage 1 attaches cue-rich / written pieces first; Stage 2 places blank scraps into leftover notches
+            pool = rich_rem if rich_rem else remaining
+            best_choice: tuple[float, int, np.ndarray, int, int, float, dict[str, float]] | None = None
 
-    return parts[0][1]
+            for p in pool:
+                pid = int(p["id"])  # type: ignore[arg-type]
+                key = (growing_members, pid)
+                if key not in pair_cache:
+                    both_oriented = (growing_orient is not None) and (p["orient"] is not None)
+                    pair_cache[key] = find_best_attachment_fft_icp(
+                        growing_rgba,
+                        p["rgba"],  # type: ignore[arg-type]
+                        orient_prealigned=both_oriented,
+                        base_orient_deg=growing_orient,
+                        part_orient_deg=p["orient"],  # type: ignore[arg-type]
+                        max_ov_ratio=0.024,
+                    )
+                match = pair_cache[key]
+                if match is None:
+                    continue
+                p_rot, rdx, rdy, msc, metrics = match
+                h1, w1 = growing_rgba.shape[:2]
+                h2, w2 = p_rot.shape[:2]
+                bw = max(w1, rdx + w2) - min(0, rdx)
+                bh = max(h1, rdy + h2) - min(0, rdy)
+                fg_union = int(np.count_nonzero(growing_rgba[:, :, 3] > 0)) + int(p["area"])  # type: ignore[arg-type]
+                fill = float(fg_union) / float(max(1, bw * bh))
+                # Mild preference for keeping sheet compact while trusting v2 seam score (margins + phase + rays + pocket)
+                rank = msc + fill * 220.0
+                if best_choice is None or rank > best_choice[0]:
+                    best_choice = (rank, pid, p_rot, rdx, rdy, msc, metrics)
+
+            if best_choice is None:
+                # If only rich pool failed, fall back to blank pool; else defer remaining cleanly
+                if pool is rich_rem and len(remaining) > len(rich_rem):
+                    for rp in rich_rem:
+                        unmatched_pieces.append(rp)
+                    remaining = [p for p in remaining if not p["is_rich"]]
+                    continue
+                unmatched_pieces.extend(remaining)
+                break
+
+            rank, pick_pid, p_rot, rdx, rdy, msc, metrics = best_choice
+            picked = next(p for p in remaining if int(p["id"]) == pick_pid)  # type: ignore[arg-type]
+
+            growing_rgba = _merge_two_composites(
+                growing_rgba,
+                p_rot,
+                rdx,
+                rdy,
+                equalize_exposure=equalize_exposure,
+                feather_radius_px=feather_radius_px,
+                bridge_micro_gaps_px=effective_bridge,
+            )
+            if growing_orient is None and picked["orient"] is not None:
+                growing_orient = 0.0
+            growing_members = tuple(sorted(growing_members + (str(picked["label"]),)))
+            remaining = [p for p in remaining if int(p["id"]) != pick_pid]  # type: ignore[arg-type]
+
+            cum_score += float(msc)
+            total_pocket_px += float(metrics.get("pocket_px", 0.0))
+            total_ray_misses += float(metrics.get("ray_misses", 0.0))
+
+            if step_frames is not None:
+                snap = _encode_step_snapshot_png(growing_rgba)
+                if snap:
+                    ang_v = metrics.get("angle_deg", 0.0)
+                    tt_v = metrics.get("torn_torn_px", 0.0)
+                    ph_v = metrics.get("line_phase_score", 0.0)
+                    ray_v = metrics.get("ray_hits", 0.0)
+                    pk_v = metrics.get("pocket_px", 0.0)
+                    ov_v = metrics.get("overlap_px", 0.0)
+                    stk_v = metrics.get("stroke_hits", 0.0)
+                    seed_frames.append(
+                        (
+                            "merge_step",
+                            f"Step {step_num}: + {picked['label']}",
+                            (
+                                f"Aligned at {ang_v:+.1f}° • torn-rim {tt_v:.0f} px • "
+                                f"phase {ph_v:+.2f} • rays {ray_v:.0f} • stroke {stk_v:.0f} • "
+                                f"pocket {pk_v:.0f} px • overlap {ov_v:.0f} px • score {msc:.1f}"
+                            ),
+                            snap,
+                            metrics,
+                        )
+                    )
+            step_num += 1
+
+        # Fallback append any truly unattachable piece side-by-side so zero pixels are ever lost
+        for up in unmatched_pieces:
+            p_rgba = up["rgba"]  # type: ignore[assignment]
+            h1, w1 = growing_rgba.shape[:2]
+            h2, w2 = p_rgba.shape[:2]
+            out_w, out_h = w1 + w2 + 24, max(h1, h2)
+            canvas = np.zeros((out_h, out_w, 4), dtype=np.uint8)
+            canvas[:h1, :w1] = growing_rgba
+            canvas[:h2, w1 + 24 : w1 + 24 + w2] = p_rgba
+            growing_rgba = canvas
+
+        # Evaluate full assembled page quality
+        gh, gw = growing_rgba.shape[:2]
+        fg_total = int(np.count_nonzero(growing_rgba[:, :, 3] > 0))
+        fill_final = float(fg_total) / float(max(1, gh * gw))
+        aspect = max(gw / max(1, gh), gh / max(1, gw))
+        aspect_pen = max(0.0, (aspect - 2.4) * 320.0)
+        unmatched_pen = float(len(unmatched_pieces)) * 600.0
+        final_obj = (
+            cum_score
+            + fill_final * 720.0
+            - aspect_pen
+            - unmatched_pen
+            - total_ray_misses * 90.0
+            - total_pocket_px * 0.45
+        )
+        if best_overall is None or final_obj > best_overall[0]:
+            best_overall = (final_obj, str(seed["label"]), growing_rgba, seed_frames)
+
+    assert best_overall is not None
+    if step_frames is not None:
+        step_frames.extend(best_overall[3])
+    return best_overall[2]
 
